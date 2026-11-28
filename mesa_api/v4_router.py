@@ -922,6 +922,16 @@ async def _resolve_v4_scope(
     return (tenant_id, workspace_id, effective_agent, datasets, "")
 
 
+async def _close_adapter(adapter: Any) -> None:
+    aclose = getattr(adapter, "aclose", None)
+    if callable(aclose):
+        await aclose()
+        return
+    close = getattr(adapter, "close", None)
+    if callable(close):
+        close()
+
+
 async def execute_v4_ask(
     *,
     request: Request,
@@ -951,108 +961,111 @@ async def execute_v4_ask(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     try:
-        certification_metadata: dict[str, Any] = {}
-        principal = _active_principal(request)
-        valid_at_iso = (
-            payload.valid_at.astimezone(timezone.utc).isoformat()
-            if payload.valid_at
-            else None
-        )
-        valid_from_iso = (
-            payload.valid_from.astimezone(timezone.utc).isoformat()
-            if payload.valid_from
-            else None
-        )
-        valid_to_iso = (
-            payload.valid_to.astimezone(timezone.utc).isoformat()
-            if payload.valid_to
-            else None
-        )
-        if payload.retrieval_mode == "adaptive":
-            planner = BoundedQueryPlanner(adapter)
-            retriever = BoundedAdaptiveQueryRetriever(dao, planner)
-            adaptive_result = await retriever.retrieve(
+        try:
+            certification_metadata: dict[str, Any] = {}
+            principal = _active_principal(request)
+            valid_at_iso = (
+                payload.valid_at.astimezone(timezone.utc).isoformat()
+                if payload.valid_at
+                else None
+            )
+            valid_from_iso = (
+                payload.valid_from.astimezone(timezone.utc).isoformat()
+                if payload.valid_from
+                else None
+            )
+            valid_to_iso = (
+                payload.valid_to.astimezone(timezone.utc).isoformat()
+                if payload.valid_to
+                else None
+            )
+            if payload.retrieval_mode == "adaptive":
+                planner = BoundedQueryPlanner(adapter)
+                retriever = BoundedAdaptiveQueryRetriever(dao, planner)
+                adaptive_result = await retriever.retrieve(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    dataset_ids=datasets,
+                    query=payload.question,
+                    limit=payload.limit,
+                    document_ids=payload.document_ids,
+                    jurisdiction=payload.jurisdiction,
+                    valid_at=valid_at_iso,
+                    valid_from=valid_from_iso,
+                    valid_to=valid_to_iso,
+                    request_principal_id=str(principal.principal_id),
+                    certification_metadata=certification_metadata,
+                )
+                results = adaptive_result.candidates[: payload.limit]
+            else:
+                search_kwargs: dict[str, Any] = {
+                    "tenant_id": tenant_id,
+                    "agent_id": agent_id,
+                    "dataset_ids": datasets,
+                    "query": payload.question,
+                    "limit": payload.limit,
+                    "jurisdiction": payload.jurisdiction,
+                    "valid_at": valid_at_iso,
+                    "valid_from": valid_from_iso,
+                    "valid_to": valid_to_iso,
+                    "request_principal_id": str(principal.principal_id),
+                    "certification_metadata": certification_metadata,
+                }
+                if payload.document_ids is not None:
+                    search_kwargs["document_ids"] = payload.document_ids
+                results = await dao.search_v4_memory(**search_kwargs)
+        except EmbeddingMigrationRequiredError:
+            raise HTTPException(
+                status_code=409,
+                detail="embedding_migration_required",
+            )
+        except (
+            VectorSearchError,
+            EmbeddingUnavailableError,
+            EmbeddingGenerationError,
+            ExternalProviderForbiddenError,
+            EmbeddingIdentityMismatchError,
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="vector_backend_unavailable",
+            )
+
+        expanded_texts: dict[int, str] | None = None
+        if payload.expand != "none" and results:
+            expanded_texts = await dao.expand_v4_passages(
                 tenant_id=tenant_id,
                 agent_id=agent_id,
                 dataset_ids=datasets,
-                query=payload.question,
-                limit=payload.limit,
+                results=results,
+                expand=payload.expand,
                 document_ids=payload.document_ids,
                 jurisdiction=payload.jurisdiction,
                 valid_at=valid_at_iso,
                 valid_from=valid_from_iso,
                 valid_to=valid_to_iso,
-                request_principal_id=str(principal.principal_id),
-                certification_metadata=certification_metadata,
             )
-            results = adaptive_result.candidates[: payload.limit]
-        else:
-            search_kwargs: dict[str, Any] = {
-                "tenant_id": tenant_id,
-                "agent_id": agent_id,
-                "dataset_ids": datasets,
-                "query": payload.question,
-                "limit": payload.limit,
-                "jurisdiction": payload.jurisdiction,
-                "valid_at": valid_at_iso,
-                "valid_from": valid_from_iso,
-                "valid_to": valid_to_iso,
-                "request_principal_id": str(principal.principal_id),
-                "certification_metadata": certification_metadata,
-            }
-            if payload.document_ids is not None:
-                search_kwargs["document_ids"] = payload.document_ids
-            results = await dao.search_v4_memory(**search_kwargs)
-    except EmbeddingMigrationRequiredError:
-        raise HTTPException(
-            status_code=409,
-            detail="embedding_migration_required",
-        )
-    except (
-        VectorSearchError,
-        EmbeddingUnavailableError,
-        EmbeddingGenerationError,
-        ExternalProviderForbiddenError,
-        EmbeddingIdentityMismatchError,
-    ):
-        raise HTTPException(
-            status_code=503,
-            detail="vector_backend_unavailable",
-        )
 
-    expanded_texts: dict[int, str] | None = None
-    if payload.expand != "none" and results:
-        expanded_texts = await dao.expand_v4_passages(
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            dataset_ids=datasets,
-            results=results,
-            expand=payload.expand,
-            document_ids=payload.document_ids,
-            jurisdiction=payload.jurisdiction,
-            valid_at=valid_at_iso,
-            valid_from=valid_from_iso,
-            valid_to=valid_to_iso,
-        )
-
-    degraded = list(certification_metadata.get("degraded_sources", []))
-    try:
-        return await answer_from_results(
-            question=payload.question,
-            results=results,
-            adapter=adapter,
-            degraded_sources=degraded,
-            expanded_texts=expanded_texts,
-        )
-    except LLMResponseError as exc:
-        raise HTTPException(
-            status_code=503, detail=f"LLM provider returned malformed response: {exc}"
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"LLM provider unavailable: {type(exc).__name__}",
-        ) from exc
+        degraded = list(certification_metadata.get("degraded_sources", []))
+        try:
+            return await answer_from_results(
+                question=payload.question,
+                results=results,
+                adapter=adapter,
+                degraded_sources=degraded,
+                expanded_texts=expanded_texts,
+            )
+        except LLMResponseError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"LLM provider returned malformed response: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"LLM provider unavailable: {type(exc).__name__}",
+            ) from exc
+    finally:
+        await _close_adapter(adapter)
 
 
 async def _authorize_mutation_access(
@@ -1193,7 +1206,7 @@ def create_v4_router(
         )
         await _require_mutation_admission(dao)
         try:
-            await dao.ensure_v4_catalog_scope(
+            created = await dao.ensure_v4_catalog_scope(
                 tenant_id=payload.tenant_id,
                 workspace_id=payload.workspace_id,
                 dataset_id=payload.dataset_id,
@@ -1203,6 +1216,15 @@ def create_v4_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        if created is True:
+            creator_principal = _active_principal(request).principal_id
+            for permission in ("PURGE", "ROLLBACK"):
+                await access_control.grant_dataset_permission(
+                    creator_principal,
+                    tenant_id=payload.tenant_id,
+                    dataset_id=payload.dataset_id,
+                    permission=permission,
+                )
         return payload.model_dump()
 
     @router.get("/catalog/datasets")
@@ -1213,9 +1235,12 @@ def create_v4_router(
         dao: MemoryDAO = Depends(get_dao),
         access_control: AccessControl = Depends(get_access_control),
     ) -> dict:
-        datasets = await dao.list_v4_datasets(
-            tenant_id=tenant_id, workspace_id=workspace_id
-        )
+        try:
+            datasets = await dao.list_v4_datasets(
+                tenant_id=tenant_id, workspace_id=workspace_id
+            )
+        except CatalogIdentityNotFoundError:
+            return {"datasets": []}
         visible = []
         for dataset in datasets:
             try:
@@ -1928,7 +1953,14 @@ def create_v4_router(
                 "content": content,
             }
         )
-        return await _ingest_document(request, payload, dao, resolved_scope, locations)
+        return await _ingest_document(
+            request,
+            payload,
+            dao,
+            resolved_scope,
+            locations,
+            default_external_ref=payload.source_ref,
+        )
 
     async def _ingest_document(
         request: Request,
@@ -1936,6 +1968,8 @@ def create_v4_router(
         dao: MemoryDAO,
         resolved_scope: tuple[str, str, str, list[str], str],
         source_locations: DocumentLocations | None = None,
+        *,
+        default_external_ref: str | None = None,
     ) -> dict:
         tenant_id, workspace_id, agent_id, _datasets, effective_session_id = resolved_scope
         await _require_mutation_admission(dao, require_projection_consumer=True)
@@ -1955,7 +1989,10 @@ def create_v4_router(
         async with document_admission_lock:
             try:
                 document = await dao.create_v4_document(
-                    **scope, document_id=payload.document_id, title=payload.title
+                    **scope,
+                    document_id=payload.document_id,
+                    title=payload.title,
+                    default_external_ref=default_external_ref,
                 )
                 if document["status"] == "PURGED":
                     raise ValueError("document is purged")
@@ -2365,42 +2402,45 @@ def create_v4_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         try:
-            doc_text = await dao.get_v4_document_text(
-                tenant_id=payload.tenant_id,
-                dataset_id=payload.dataset_id,
-                document_id=document_id,
-                revision_id=payload.revision_id,
-            )
-        except CatalogIdentityNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            try:
+                doc_text = await dao.get_v4_document_text(
+                    tenant_id=payload.tenant_id,
+                    dataset_id=payload.dataset_id,
+                    document_id=document_id,
+                    revision_id=payload.revision_id,
+                )
+            except CatalogIdentityNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        try:
-            return await summarize_document_text(
-                document_id=str(doc_text["document_id"]),
-                revision_id=str(doc_text["revision_id"]),
-                revision_number=int(doc_text["revision_number"]),
-                status=str(doc_text["status"]),
-                text=str(doc_text["text"]),
-                adapter=adapter,
-                context_token_budget=int(config.context_window_limit),
-            )
-        except DocumentTooLongToSummarizeError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except LLMResponseError as exc:
-            # LLMResponseError is a ValueError; catch it before the 422 branch.
-            raise HTTPException(
-                status_code=503,
-                detail=f"LLM provider returned malformed response: {exc}",
-            ) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"LLM provider unavailable: {type(exc).__name__}",
-            ) from exc
+            try:
+                return await summarize_document_text(
+                    document_id=str(doc_text["document_id"]),
+                    revision_id=str(doc_text["revision_id"]),
+                    revision_number=int(doc_text["revision_number"]),
+                    status=str(doc_text["status"]),
+                    text=str(doc_text["text"]),
+                    adapter=adapter,
+                    context_token_budget=int(config.context_window_limit),
+                )
+            except DocumentTooLongToSummarizeError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except LLMResponseError as exc:
+                # LLMResponseError is a ValueError; catch it before the 422 branch.
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"LLM provider returned malformed response: {exc}",
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"LLM provider unavailable: {type(exc).__name__}",
+                ) from exc
+        finally:
+            await _close_adapter(adapter)
 
     @router.post("/memory/search", response_model=V4SearchResponse)
     async def search_memory(

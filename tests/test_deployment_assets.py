@@ -9,6 +9,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 from mesa_memory.config import RuntimeProfile
@@ -235,6 +236,10 @@ def test_documented_public_api_examples_match_authenticated_route_contract() -> 
     assert 'hit.get("provenance", [])' in v4_example
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="executes POSIX bash/mktemp/kill quickstart examples",
+)
 def test_getting_started_runs_every_example_against_a_fresh_store(tmp_path) -> None:
     guide = (ROOT / "docs/getting-started.md").read_text(encoding="utf-8")
     fences = re.findall(r"^```([^\n]*)\n(.*?)^```$", guide, re.MULTILINE | re.DOTALL)
@@ -504,3 +509,46 @@ def test_release_workflow_waits_for_reusable_ci_workflow() -> None:
     publish_job = release_workflow["jobs"]["publish"]
     assert publish_job["needs"] == "build"
     assert publish_job["permissions"] == {"id-token": "write"}
+
+
+def test_ci_includes_native_windows_and_macos_jobs() -> None:
+    ci_workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    jobs = ci_workflow["jobs"]
+    assert jobs["windows-native"]["runs-on"] == "windows-latest"
+    assert jobs["macos-native"]["runs-on"] == "macos-latest"
+    for job_name in ("windows-native", "macos-native"):
+        text = yaml.safe_dump(jobs[job_name])
+        assert "mesa_memory-*.whl" in text
+        assert "/health" in text
+        assert "test_single_writer_contract.py" in text
+
+
+def test_self_hosted_docker_compose_and_ci_smoke_job_match_d115() -> None:
+    compose = yaml.safe_load(
+        (ROOT / "docker-compose.v4.yml").read_text(encoding="utf-8")
+    )
+    service = compose["services"]["mesa-v4"]
+    env = service["environment"]
+    assert env["MESA_RATE_LIMIT_ENABLED"] == "${MESA_RATE_LIMIT_ENABLED:-true}"
+    assert env["MESA_RATE_LIMIT_PER_MINUTE"] == "${MESA_RATE_LIMIT_PER_MINUTE:-60}"
+    assert env["MESA_DAILY_REQUEST_LIMIT"] == "${MESA_DAILY_REQUEST_LIMIT:-10000}"
+    assert "mesa-v4-data:/var/lib/mesa" in service["volumes"]
+    assert service["read_only"] is True
+    assert "healthcheck" in service
+    entrypoint_text = " ".join(service["entrypoint"])
+    assert "MESA bootstrap API key (printed once; save it now): " in entrypoint_text
+    assert "exec mesa start --host 0.0.0.0" in entrypoint_text
+
+    ci_workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    docker_smoke = "\n".join(
+        str(step.get("run", ""))
+        for step in ci_workflow["jobs"]["docker-smoke"]["steps"]
+    )
+    assert "docker-compose.v4.yml" in docker_smoke
+    assert "/health" in docker_smoke
+    assert "MESA_RATE_LIMIT_ENABLED" in docker_smoke
+    assert "MESA bootstrap API key (printed once; save it now): " in docker_smoke

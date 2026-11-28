@@ -37,10 +37,43 @@ def resolve_local_paths(
     return resolved_home, resolved_storage, resolved_port
 
 
+async def _ensure_local_catalog_scope(storage_root: Path) -> None:
+    """Create the local workspace and `default` dataset if missing (D120 c).
+
+    Runs at every start so stores made by an older `mesa start`, which never
+    created them, list `default` too. `ensure_scope` is idempotent.
+    """
+    from mesa_storage.repositories.catalog import CatalogRepository
+    from mesa_storage.schemas import initialize_schema
+    from mesa_storage.sqlite_engine import AsyncEngine
+
+    engine = AsyncEngine(str(storage_root / "mesa.db"))
+    await engine.initialize()
+    try:
+        await initialize_schema(engine)
+        await CatalogRepository(engine).ensure_scope(
+            tenant_id="local",
+            workspace_id="default",
+            dataset_id="default",
+        )
+    finally:
+        await engine.close()
+
+
 async def provision_credentials(
     home: Path,
     storage_root: Path,
     port: int = 8000,
+) -> dict[str, Any]:
+    creds = await _issue_or_reuse_credentials(home, storage_root, port)
+    await _ensure_local_catalog_scope(storage_root)
+    return creds
+
+
+async def _issue_or_reuse_credentials(
+    home: Path,
+    storage_root: Path,
+    port: int,
 ) -> dict[str, Any]:
     creds_path = home / "credentials.json"
     policy_path = storage_root / "rbac_policy.db"
@@ -99,21 +132,18 @@ async def provision_credentials(
         "agent_id": "local-agent",
     }
 
-    # Write credentials.json securely with mode 0600
+    # Write credentials.json securely with mode 0600 on POSIX
     fd = os.open(creds_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with open(fd, "w", encoding="utf-8") as f:
         json.dump(creds, f, indent=2)
-    os.chmod(creds_path, 0o600)
+    if sys.platform != "win32":
+        os.chmod(creds_path, 0o600)
 
     print(f"Credentials written to {creds_path}")
     return creds
 
 
 def start_command(args: argparse.Namespace) -> None:
-    if sys.platform == "win32":
-        print("MESA runs on Linux and macOS; on Windows use Docker or WSL")
-        sys.exit(1)
-
     home, storage_root, port = resolve_local_paths(
         home=getattr(args, "home", None),
         storage_root=getattr(args, "storage_root", None),
@@ -383,9 +413,19 @@ def _resolve_mcp_server_entry() -> tuple[str, dict[str, str]]:
 
     cmd = shutil.which("mesa-mcp")
     if not cmd:
-        venv_candidate = Path(sys.executable).parent / "mesa-mcp"
-        if venv_candidate.is_file():
-            cmd = str(venv_candidate.resolve())
+        candidates = (
+            ("mesa-mcp.exe", "mesa-mcp") if sys.platform == "win32" else ("mesa-mcp",)
+        )
+        resolved_candidate = next(
+            (
+                candidate
+                for name in candidates
+                if (candidate := Path(sys.executable).parent / name).is_file()
+            ),
+            None,
+        )
+        if resolved_candidate is not None:
+            cmd = str(resolved_candidate.resolve())
         else:
             cmd = "mesa-mcp"
     else:
