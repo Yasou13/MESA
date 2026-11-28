@@ -54,8 +54,10 @@ This release includes the changes prepared for the unpublished 0.9.6 candidate.
   controlled by `MESA_RATE_LIMIT_ENABLED`: off for a local `mesa start`, on in
   the Docker profile. Wrong keys never block valid keys from the same address.
   [Security](security-and-privacy.md)
-- SQLite now waits up to 15 seconds for a busy database instead of 5, which
-  removes the occasional HTTP 503 during large ingests.
+- SQLite now waits up to 15 seconds for a busy database instead of 5. Ingests
+  past about 70,000 chunks can still get a brief HTTP 503
+  `queue_over_capacity`; the Python SDK retries it, and other clients should
+  retry the same payload. [Ingestion](concepts-and-ingestion.md)
 - Locked dependencies were updated; `pip-audit` reports no known
   vulnerabilities.
 
