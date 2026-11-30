@@ -180,6 +180,7 @@ For a direct runtime or a manually edited dotenv file, use these settings.
 | `MESA_LLM_BASE_URL` | OpenAI-compatible API base URL, such as `http://127.0.0.1:11434/v1` for Ollama. An unset URL uses the OpenAI endpoint. |
 | `MESA_LLM_API_KEY` | Provider key. Required for remote chat endpoints. A local endpoint can accept the adapter's placeholder key. |
 | `MESA_LLM_TIMEOUT_SECONDS` | Timeout per provider request. Defaults to 60 seconds. |
+| `MESA_ANSWER_MAX_TOKENS` | Output token cap for `/v4/ask`, `/v4/documents/{id}/summary`, and `/v1/chat/completions`. Defaults to `1024` (bounded `256`–`8192`). |
 | `MESA_EXTERNAL_PROVIDER_ENABLED` | Defaults to `false`. Set `true` to allow remote providers. Setup enables it when a selected endpoint is remote. |
 
 The same chat adapter serves grounded answers, summaries, optional query
@@ -262,6 +263,7 @@ See `mesa_memory/config.py` and `MesaConfig` for field declarations.
 | `embedding_model_revision` | `MESA_EMBEDDING_MODEL_REVISION` | `None` |
 | `embedding_normalized` | `MESA_EMBEDDING_NORMALIZED` | `True` |
 | `context_window_limit` | `CONTEXT_WINDOW_LIMIT` | `8000` |
+| `answer_max_tokens` | `MESA_ANSWER_MAX_TOKENS` | `1024` |
 | `lancedb_memory_limit_bytes` | `LANCEDB_MEMORY_LIMIT_BYTES` | `1073741824` |
 | `ram_allocation_fraction` | `RAM_ALLOCATION_FRACTION` | `0.18` |
 | `rrf_k` | `MESA_RRF_K` | `60` |

@@ -81,6 +81,7 @@ aliases. Revision/chunk identity, finalization and the distinction between
 | `POST` | `/v4/sessions/start` | Sunucu üretimli, dataset kapsamı değişmez session başlatır |
 | `POST` | `/v4/memory/insert` | Exact source’u kabul edip mutation ve pipeline run oluşturur |
 | `POST` | `/v4/memory/search` | Ranks authorized passages with BM25 and configured vector or assertion lanes |
+| `POST` | `/v4/memory/context` | Builds session-optional wrapped context with `READER` + `SESSION_CREATE` access |
 | `GET` | `/v4/mutations/{mutation_id}` | State, pipeline, artifact ve projection durumunu verir |
 | `POST` | `/v4/mutations/{mutation_id}/replay` | Yetkili DLQ/retry işini yeniden kuyruğa alır |
 | `POST` | `/v4/mutations/{mutation_id}/rollback` | Kaynak sahipli rollback başlatır |
@@ -106,17 +107,25 @@ through the bounded legal aliases. Caller metadata cannot supply trusted
 Search responses include `degraded_sources`: `vector` when embedding is off or any in-scope committed record has an incomplete VECTOR lane; otherwise `[]`.
 
 Search and context accept `jurisdiction`, `valid_at`, `valid_from` and
-`valid_to`. Context uses query parameters and defaults to `token_budget=2048`,
-`retrieval_mode=single` and `expand=none`. The context route uses the adaptive
-planner when extraction is enabled and retrieval needs reformulation.
+`valid_to`. Context defaults to `token_budget=2048`, `retrieval_mode=single` and
+`expand=none`; use `GET /v4/sessions/{session_id}/context` with an active session
+or `POST /v4/memory/context` with explicit `tenant_id`, `workspace_id` and
+`dataset_ids` (`READER` + `SESSION_CREATE`, no `WRITER` required). Adaptive
+retrieval runs the query planner whenever a chat LLM is configured, falling back
+to single retrieval when no LLM is configured.
 [Retrieval and context packing](retrieval-and-graph.md)
 
 ## LLM answers and summaries
 
 Ingestion, search and context work with the chat model unset. Authorized calls
 to ask, summarize or chat return HTTP `409` with `detail: "no LLM configured"`
-when the server has no chat model. Run `mesa setup` or configure the server's
-OpenAI-compatible adapter to enable these routes. [Configuration](configuration.md#local-model-setup)
+when the server has no chat model. Upstream provider errors on ask and summary
+return HTTP `503` with a safe machine-readable code (`provider_busy`,
+`provider_quota`, `provider_auth`, or `provider_unreachable`) and optional
+`Retry-After` / `retry_after` without exposing upstream response bodies or keys.
+Output length defaults to `MESA_ANSWER_MAX_TOKENS` (`1024`, bounded `256`–`8192`).
+Run `mesa setup` or configure the server's OpenAI-compatible adapter to enable
+these routes. [Configuration](configuration.md#local-model-setup)
 
 ### Ask with citations
 
@@ -173,7 +182,8 @@ Send `POST /v1/chat/completions` with the MESA API key as a Bearer token or
 in `X-API-Key`. Set `model` to `mesa` for the server's default scope or
 `mesa:<tenant>/<workspace>/<dataset>` for one named dataset. MESA answers the
 last user message that contains text through the same authorized ask path.
-Optional MESA fields are `document_ids`, `valid_at`, `limit`, `expand` and
+Optional MESA fields are `document_ids`, `valid_at`, `limit`, `max_tokens`
+(bounded `256`–`8192`, defaulting to `MESA_ANSWER_MAX_TOKENS`), `expand` and
 `retrieval_mode`.
 
 The response includes an assistant message with a numbered source list,
