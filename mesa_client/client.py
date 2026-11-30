@@ -11,10 +11,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypedDict
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from typing_extensions import Self
@@ -152,6 +153,16 @@ class V4DocumentSummaryResponse(TypedDict):
     usage: V4AskUsage
     latency_ms: float
     model: str
+
+
+class V4OriginalFile(TypedDict):
+    """Downloaded original file bytes and metadata (D127)."""
+
+    content: bytes
+    content_type: str
+    filename: str
+    sha256: str
+    size_bytes: int
 
 
 class MesaClientError(Exception):
@@ -434,6 +445,32 @@ async def _async_retry(
             await asyncio.sleep(base_delay * (2 ** (network_attempt - 1)))
 
 
+def _original_file_from_response(response: httpx.Response) -> V4OriginalFile:
+    content = response.content
+    content_type = response.headers.get("Content-Type", "application/octet-stream")
+    disposition = response.headers.get("Content-Disposition", "")
+    filename = ""
+    match_ext = re.search(r"filename\*\s*=\s*UTF-8''([^;\s]+)", disposition, re.IGNORECASE)
+    if match_ext:
+        filename = unquote(match_ext.group(1))
+    else:
+        match_plain = re.search(r'filename\s*=\s*"([^"]+)"', disposition, re.IGNORECASE)
+        if match_plain:
+            filename = match_plain.group(1)
+    sha256 = (
+        response.headers.get("X-MESA-Original-SHA256")
+        or response.headers.get("ETag", "").strip('"')
+        or hashlib.sha256(content).hexdigest()
+    )
+    return {
+        "content": content,
+        "content_type": content_type,
+        "filename": filename,
+        "sha256": sha256,
+        "size_bytes": len(content),
+    }
+
+
 class MesaClient:
     """Synchronous MESA API client.
 
@@ -470,8 +507,8 @@ class MesaClient:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        """Internal request executor with error handling and retry logic."""
+    def _request_raw(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Internal request executor returning the raw httpx.Response."""
         if isinstance(kwargs.get("params"), dict):
             kwargs["params"] = {
                 key: value
@@ -496,7 +533,11 @@ class MesaClient:
 
             return response
 
-        resp = _sync_retry(_op, self.max_retries)
+        return _sync_retry(_op, self.max_retries)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """Internal request executor with error handling and retry logic."""
+        resp = self._request_raw(method, path, **kwargs)
         return resp.json()  # type: ignore[str, Any]
 
 
@@ -536,8 +577,10 @@ class AsyncMesaClient:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.aclose()
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        """Internal request executor with error handling and retry logic."""
+    async def _request_raw(
+        self, method: str, path: str, **kwargs: Any
+    ) -> httpx.Response:
+        """Internal async request executor returning the raw httpx.Response."""
         if isinstance(kwargs.get("params"), dict):
             kwargs["params"] = {
                 key: value
@@ -562,7 +605,11 @@ class AsyncMesaClient:
 
             return response
 
-        resp = await _async_retry(_op, self.max_retries)
+        return await _async_retry(_op, self.max_retries)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """Internal request executor with error handling and retry logic."""
+        resp = await self._request_raw(method, path, **kwargs)
         return resp.json()  # type: ignore[str, Any]
 
 
@@ -1173,6 +1220,28 @@ class MesaV4Client(MesaClient):
                 "end": end,
             },
         )
+
+    def get_document_original(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for one revision (D127)."""
+        resp = self._request_raw(
+            "GET",
+            f"/v4/documents/{quote(document_id, safe='')}/original",
+            params={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "revision_id": revision_id,
+            },
+        )
+        return _original_file_from_response(resp)
 
     def summarize_document(
         self,
@@ -1845,6 +1914,28 @@ class AsyncMesaV4Client(AsyncMesaClient):
             },
         )
 
+    async def get_document_original(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for one revision (D127)."""
+        resp = await self._request_raw(
+            "GET",
+            f"/v4/documents/{quote(document_id, safe='')}/original",
+            params={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "revision_id": revision_id,
+            },
+        )
+        return _original_file_from_response(resp)
+
     async def summarize_document(
         self,
         *,
@@ -2265,6 +2356,21 @@ class Mesa:
             revision_id=revision_id,
             start=start,
             end=end,
+        )
+
+    def get_document_original(
+        self,
+        document_id: str,
+        *,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for a revision (D127)."""
+        return self._client.get_document_original(
+            tenant_id=self.tenant_id,
+            workspace_id=self.workspace_id,
+            dataset_id=self.dataset_id,
+            document_id=document_id,
+            revision_id=revision_id,
         )
 
     def summarize(

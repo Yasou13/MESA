@@ -36,6 +36,7 @@ class StoredOriginal:
     sha256: str
     size_bytes: int
     path: Path
+    deduplicated: bool = False
 
 
 def content_type_for_filename(filename: str) -> str:
@@ -128,7 +129,8 @@ def store_original_stream(
         shard_dir.mkdir(parents=True, exist_ok=True)
         _chmod_owner_only(shard_dir, 0o700)
         target = shard_dir / sha_hex
-        if target.exists():
+        deduplicated = target.exists()
+        if deduplicated:
             # Content-addressed deduplication: identical bytes already persisted.
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
@@ -136,7 +138,12 @@ def store_original_stream(
             os.replace(tmp_path, target)
             _chmod_owner_only(target, 0o600)
             _fsync_dir(shard_dir)
-        return StoredOriginal(sha256=sha_hex, size_bytes=size_bytes, path=target)
+        return StoredOriginal(
+            sha256=sha_hex,
+            size_bytes=size_bytes,
+            path=target,
+            deduplicated=deduplicated,
+        )
     except Exception:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)

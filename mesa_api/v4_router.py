@@ -14,14 +14,17 @@ import json
 import logging
 import math
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from itertools import pairwise
-from typing import Annotated, Any, Callable, Literal
+from pathlib import Path
+from typing import Annotated, Any, BinaryIO, Callable, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -42,6 +45,7 @@ from mesa_api.document_files import (
     DocumentFileError,
     DocumentTextTooLargeError,
     extract_document_file_with_metadata,
+    sanitize_upload_filename,
 )
 from mesa_api.identifier_validation import PublicIdentifier, SourceIdentifier
 from mesa_memory.adapter.base import LLMNotConfiguredError, LLMResponseError
@@ -82,6 +86,12 @@ from mesa_storage.dao import (
 )
 from mesa_storage.document_locations import DocumentLocations, document_chunk_boundaries
 from mesa_storage.legal_identity import canonicalize_trusted_legal_identity
+from mesa_storage.originals import (
+    OriginalTooLargeError,
+    content_type_for_filename,
+    delete_original,
+    store_original_stream,
+)
 from mesa_storage.repositories.catalog import CatalogIdentityNotFoundError
 from mesa_storage.repositories.operations import (
     OperationActiveConflictError,
@@ -560,6 +570,19 @@ class V4DocumentRevisionStatus(BaseModel):
     total_chunks: int = Field(ge=0)
     chunks_by_state: dict[str, int]
     error: V4DocumentError | None = None
+    has_original: bool = False
+    original_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_filename: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_content_type: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_size_bytes: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
     page_count: int | None = Field(
         default=None, ge=0, exclude_if=lambda value: value is None
     )
@@ -580,6 +603,7 @@ class V4DocumentStatusResponse(BaseModel):
     status: str
     external_ref: str | None = None
     created_at: str
+    has_original: bool = False
     revisions: list[V4DocumentRevisionStatus]
 
 
@@ -2073,6 +2097,16 @@ def create_v4_router(
                 raise HTTPException(422, "A file is required.")
             if file.size is not None and file.size > MAX_FILE_BYTES:
                 raise HTTPException(413, "file exceeds 50 MB")
+            original_max_bytes = int(config.original_max_mb) * 1024 * 1024
+            if (
+                config.keep_originals
+                and file.size is not None
+                and file.size > original_max_bytes
+            ):
+                raise HTTPException(
+                    413,
+                    f"file exceeds original size limit ({config.original_max_mb} MB)",
+                )
             if fields.keys() - V4DocumentUploadFields.model_fields.keys():
                 raise HTTPException(422, "Unknown upload field.")
             try:
@@ -2112,26 +2146,36 @@ def create_v4_router(
                 ) from exc
             except DocumentFileError as exc:
                 raise HTTPException(422, str(exc)) from exc
+            if file_metadata:
+                metadata = {**metadata, **file_metadata}
+            payload = await _validate_document_payload(
+                {
+                    **upload.model_dump(exclude={"metadata", "valid_from", "valid_to"}),
+                    "metadata": metadata,
+                    "content": content,
+                }
+            )
+            original_upload: tuple[BinaryIO, str, str, int] | None = None
+            if config.keep_originals:
+                safe_name = sanitize_upload_filename(file.filename)
+                original_upload = (
+                    file.file,
+                    safe_name,
+                    content_type_for_filename(safe_name),
+                    original_max_bytes,
+                )
+            return await _ingest_document(
+                request,
+                payload,
+                dao,
+                resolved_scope,
+                locations,
+                default_external_ref=payload.source_ref,
+                file_metadata=file_metadata,
+                original_upload=original_upload,
+            )
         finally:
             await form.close()
-        if file_metadata:
-            metadata = {**metadata, **file_metadata}
-        payload = await _validate_document_payload(
-            {
-                **upload.model_dump(exclude={"metadata", "valid_from", "valid_to"}),
-                "metadata": metadata,
-                "content": content,
-            }
-        )
-        return await _ingest_document(
-            request,
-            payload,
-            dao,
-            resolved_scope,
-            locations,
-            default_external_ref=payload.source_ref,
-            file_metadata=file_metadata,
-        )
 
     async def _ingest_document(
         request: Request,
@@ -2142,6 +2186,7 @@ def create_v4_router(
         *,
         default_external_ref: str | None = None,
         file_metadata: dict[str, int] | None = None,
+        original_upload: tuple[BinaryIO, str, str, int] | None = None,
     ) -> dict:
         tenant_id, workspace_id, agent_id, _datasets, effective_session_id = resolved_scope
         await _require_mutation_admission(dao, require_projection_consumer=True)
@@ -2235,19 +2280,53 @@ def create_v4_router(
                             supersedes_id = None
                         else:
                             supersedes_id = active["revision_id"]
-                    revision = await dao.create_v4_revision(
-                        **scope,
-                        document_id=payload.document_id,
-                        revision_id=revision_id,
-                        revision_number=max(
-                            (r["revision_number"] for r in revisions), default=0
+                    stored_original = None
+                    orig_filename: str | None = None
+                    orig_content_type: str | None = None
+                    if original_upload is not None:
+                        orig_stream, orig_filename, orig_content_type, orig_max_bytes = (
+                            original_upload
                         )
-                        + 1,
-                        content_hash=content_hash,
-                        supersedes_revision_id=supersedes_id,
-                        chunking_plan=configured_plan,
-                        source_locations=source_locations,
-                    )
+                        try:
+                            stored_original = await asyncio.to_thread(
+                                store_original_stream,
+                                dao.storage_root,
+                                orig_stream,
+                                max_bytes=orig_max_bytes,
+                            )
+                        except OriginalTooLargeError as exc:
+                            raise HTTPException(
+                                413,
+                                f"file exceeds original size limit ({config.original_max_mb} MB)",
+                            ) from exc
+                    try:
+                        revision = await dao.create_v4_revision(
+                            **scope,
+                            document_id=payload.document_id,
+                            revision_id=revision_id,
+                            revision_number=max(
+                                (r["revision_number"] for r in revisions), default=0
+                            )
+                            + 1,
+                            content_hash=content_hash,
+                            supersedes_revision_id=supersedes_id,
+                            chunking_plan=configured_plan,
+                            source_locations=source_locations,
+                            original_sha256=(
+                                stored_original.sha256 if stored_original else None
+                            ),
+                            original_filename=orig_filename if stored_original else None,
+                            original_content_type=(
+                                orig_content_type if stored_original else None
+                            ),
+                            original_size_bytes=(
+                                stored_original.size_bytes if stored_original else None
+                            ),
+                        )
+                    except Exception:
+                        if stored_original is not None and not stored_original.deduplicated:
+                            delete_original(dao.storage_root, stored_original.sha256)
+                        raise
                 elif revision["status"] == "PENDING":
                     existing_pending_vf = str(revision.get("valid_from") or "")
                     if existing_pending_vf and existing_pending_vf != new_valid_from:
@@ -2487,6 +2566,79 @@ def create_v4_router(
             )
         except CatalogIdentityNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get(
+        "/documents/{document_id}/original",
+        response_model=None,
+    )
+    async def get_document_original(
+        document_id: SourceIdentifier,
+        tenant_id: PublicIdentifier,
+        workspace_id: PublicIdentifier,
+        dataset_id: PublicIdentifier,
+        request: Request,
+        revision_id: SourceIdentifier | None = None,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> StreamingResponse:
+        """Stream the stored original uploaded file bytes for a revision (D127)."""
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            dataset_ids=[dataset_id],
+            required_role="READER",
+        )
+        try:
+            await dao.verify_v4_workspace_datasets(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_ids=[dataset_id],
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        try:
+            original = await dao.get_v4_document_original(
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                document_id=document_id,
+                revision_id=revision_id,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        blob_path: Path = original["path"]
+        filename = str(original["filename"])
+        ascii_fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", filename).strip() or "document"
+        disposition = (
+            f'attachment; filename="{ascii_fallback}"; '
+            f"filename*=UTF-8''{quote(filename, safe='')}"
+        )
+
+        def _iter_blob() -> Iterator[bytes]:
+            with blob_path.open("rb") as stream:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _iter_blob(),
+            media_type=str(original["content_type"]),
+            headers={
+                "Content-Length": str(int(original["size_bytes"])),
+                "Content-Disposition": disposition,
+                "X-Content-Type-Options": "nosniff",
+                "ETag": f'"{original["sha256"]}"',
+                "X-MESA-Original-SHA256": str(original["sha256"]),
+            },
+        )
 
     @router.get(
         "/documents/{document_id}/text",

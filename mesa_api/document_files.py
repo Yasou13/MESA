@@ -168,7 +168,7 @@ def _extract_segments(
     return "".join(parts), locations
 
 
-def _sanitize_upload_filename(filename: str) -> str:
+def sanitize_upload_filename(filename: str) -> str:
     """Validate and extract only the safe basename of an uploaded filename."""
     if not filename or _FILENAME_CONTROL_RE.search(filename):
         raise DocumentFileError("Invalid file name.")
@@ -177,6 +177,9 @@ def _sanitize_upload_filename(filename: str) -> str:
     if not basename or basename in {".", ".."}:
         raise DocumentFileError("Invalid file name.")
     return basename
+
+
+_sanitize_upload_filename = sanitize_upload_filename
 
 
 def extract_document_file_with_metadata(
@@ -262,6 +265,6 @@ def extract_document_file_with_metadata(
 def extract_document_file(
     file: BinaryIO, filename: str
 ) -> tuple[str, DocumentLocations]:
-    """Extract text without changing the original file or retaining its bytes."""
+    """Extract text and file coordinates without modifying the input stream."""
     text, locations, _meta = extract_document_file_with_metadata(file, filename)
     return text, locations

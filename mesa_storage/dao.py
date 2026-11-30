@@ -29,6 +29,7 @@ from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
 
@@ -40,8 +41,8 @@ from mesa_storage.document_locations import (
     document_citation,
     document_locations_for_range,
 )
-from mesa_storage.originals import delete_original, original_path
 from mesa_storage.error_messages import format_failure_error
+from mesa_storage.originals import delete_original, original_path
 from mesa_storage.legal_identity import (
     LegalEntityResolver,
     canonicalize_trusted_legal_identity,
@@ -743,7 +744,6 @@ class MemoryDAO:
         return self._canonical_v4_writes_enabled
 
     @property
-    @property
     def storage_root(self) -> Path:
         """Directory holding the canonical SQLite database and original blobs."""
         raw = str(self._sql.db_path)
@@ -751,6 +751,7 @@ class MemoryDAO:
             raise RuntimeError("in-memory SQLite database has no storage_root")
         return Path(raw).resolve().parent
 
+    @property
     def embedding_enabled(self) -> bool:
         """Whether this runtime may produce or query semantic vectors."""
         return self._embedding_enabled
