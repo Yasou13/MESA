@@ -42,13 +42,13 @@ from mesa_storage.document_locations import (
     document_locations_for_range,
 )
 from mesa_storage.error_messages import format_failure_error
-from mesa_storage.originals import delete_original, original_path
 from mesa_storage.legal_identity import (
     LegalEntityResolver,
     canonicalize_trusted_legal_identity,
     normalize_law_name,
     normalize_turkish,
 )
+from mesa_storage.originals import delete_original, original_path
 from mesa_storage.rebuild_health import RebuildHealthReader
 from mesa_storage.repositories.catalog import (
     CatalogIdentityNotFoundError,
