@@ -45,6 +45,7 @@ class OpenAIChatCompletionsRequest(BaseModel):
     )
     valid_at: datetime | None = None
     limit: int = Field(default=8, ge=1, le=50)
+    max_tokens: int | None = Field(default=None, ge=256, le=8192)
     expand: Literal["none", "neighbors", "article"] = "none"
     retrieval_mode: Literal["single", "adaptive"] = "single"
 
@@ -171,6 +172,7 @@ def create_chat_router(
             payload=ask_request,
             dao=dao,
             access_control=access_control,
+            max_tokens=payload.max_tokens,
         )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"

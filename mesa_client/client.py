@@ -262,19 +262,44 @@ def _retry_after_seconds(response: httpx.Response, default: float = 5.0) -> floa
     return max(0.0, min(default, 10.0))
 
 
+def _rewind_files(files: Any) -> None:
+    """Rewind any seekable file handles in an httpx ``files`` argument before a request."""
+    if not files:
+        return
+    entries = files.values() if isinstance(files, dict) else (
+        item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        for item in files
+    )
+    for entry in entries:
+        candidate = (
+            entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+        )
+        seek = getattr(candidate, "seek", None)
+        seekable = getattr(candidate, "seekable", None)
+        if callable(seek) and (not callable(seekable) or seekable()):
+            try:
+                seek(0)
+            except (OSError, ValueError):
+                pass
+
+
 def _parse_api_error(response: httpx.Response) -> MesaAPIError:
     """Parses an API error response and converts it into a MesaAPIError."""
     retry_after: float | None = None
     raw_retry = response.headers.get("Retry-After")
     if raw_retry is not None:
         try:
-            retry_after = max(0.0, min(float(raw_retry), 10.0))
+            parsed = float(raw_retry)
+            if parsed >= 0.0:
+                retry_after = min(parsed, 3600.0)
         except (ValueError, TypeError):
             pass
     data: Any = None
     try:
         data = response.json()
         error_resp = ErrorResponse(**data)
+        if retry_after is None and error_resp.retry_after is not None:
+            retry_after = min(float(error_resp.retry_after), 3600.0)
         return MesaAPIError(
             error_resp.status_code,
             error_resp.error,
@@ -286,6 +311,13 @@ def _parse_api_error(response: httpx.Response) -> MesaAPIError:
         detail = response.text
         if isinstance(data, dict) and "detail" in data:
             detail = str(data["detail"])
+        if retry_after is None and isinstance(data, dict) and data.get("retry_after") is not None:
+            try:
+                parsed_body = float(data["retry_after"])
+                if parsed_body >= 0.0:
+                    retry_after = min(parsed_body, 3600.0)
+            except (ValueError, TypeError):
+                pass
         return MesaAPIError(
             response.status_code,
             "UnknownError",
@@ -448,6 +480,7 @@ class MesaClient:
             }
 
         def _op() -> httpx.Response:
+            _rewind_files(kwargs.get("files"))
             response = self._client.request(method, path, **kwargs)
             # Catch 4XX and 5XX status codes
             if 400 <= response.status_code < 600:
@@ -513,6 +546,7 @@ class AsyncMesaClient:
             }
 
         async def _op() -> httpx.Response:
+            _rewind_files(kwargs.get("files"))
             response = await self._client.request(method, path, **kwargs)
             # Catch 4XX and 5XX status codes
             if 400 <= response.status_code < 600:

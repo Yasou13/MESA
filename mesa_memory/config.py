@@ -541,6 +541,9 @@ class MesaConfig(BaseSettings):
     )
 
     context_window_limit: int = 8000
+    answer_max_tokens: int = Field(
+        1024, ge=256, le=8192, validation_alias="MESA_ANSWER_MAX_TOKENS"
+    )
     lancedb_memory_limit_bytes: int = _SAFE_MODE_RAM_BYTES
 
     # Dynamic limits: fraction of total RAM allocated to LanceDB (M1)

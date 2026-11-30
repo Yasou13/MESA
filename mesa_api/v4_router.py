@@ -12,9 +12,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from itertools import pairwise
 from typing import Annotated, Any, Callable, Literal
 
@@ -932,12 +934,108 @@ async def _close_adapter(adapter: Any) -> None:
         close()
 
 
+def _extract_provider_retry_after(exc: Exception) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            seconds = float(text)
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return min(seconds, 3600.0)
+        except ValueError:
+            pass
+        try:
+            target = parsedate_to_datetime(text)
+            if target is not None:
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                if math.isfinite(delta):
+                    return max(0.0, min(delta, 3600.0))
+        except (TypeError, ValueError):
+            pass
+    raw_ms = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
+    if isinstance(raw_ms, str) and raw_ms.strip():
+        try:
+            seconds = float(raw_ms.strip()) / 1000.0
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return min(seconds, 3600.0)
+        except ValueError:
+            pass
+    return None
+
+
+def _classify_provider_error(exc: Exception) -> tuple[str, float | None]:
+    """Map an upstream LLM exception to a safe code and optional retry_after (D122)."""
+    type_name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    resp = getattr(exc, "response", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+    retry_after = _extract_provider_retry_after(exc)
+
+    hints: list[str] = []
+    exc_code = getattr(exc, "code", None)
+    if exc_code:
+        hints.append(str(exc_code).lower())
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error") if isinstance(body.get("error"), dict) else body
+        for key in ("code", "type", "message"):
+            val = inner.get(key)
+            if val:
+                hints.append(str(val).lower())
+    hint_blob = " ".join(hints)
+
+    if type_name in {"AuthenticationError", "PermissionDeniedError"} or status in {401, 403}:
+        return "provider_auth", None
+    if status == 402 or any(
+        token in hint_blob
+        for token in (
+            "insufficient_quota",
+            "quota",
+            "billing_hard_limit",
+            "credit_balance",
+        )
+    ):
+        return "provider_quota", None
+    if (
+        type_name == "RateLimitError"
+        or status in {429, 503, 529}
+        or any(
+            token in hint_blob
+            for token in (
+                "rate_limit",
+                "overloaded",
+                "too_many_requests",
+                "server_overloaded",
+            )
+        )
+    ):
+        return "provider_busy", retry_after
+    return "provider_unreachable", retry_after
+
+
+def _provider_http_exception(exc: Exception) -> HTTPException:
+    code, retry_after = _classify_provider_error(exc)
+    headers: dict[str, str] | None = None
+    if retry_after is not None:
+        delay = math.ceil(retry_after) if retry_after > 0 else 0
+        headers = {"Retry-After": str(delay)}
+    return HTTPException(status_code=503, detail=code, headers=headers)
+
+
 async def execute_v4_ask(
     *,
     request: Request,
     payload: V4AskRequest,
     dao: MemoryDAO,
     access_control: AccessControl,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Shared D103 ask pipeline used by POST /v4/ask and POST /v1/chat/completions."""
     tenant_id, _workspace_id, agent_id, datasets, _effective_session_id = (
@@ -1047,6 +1145,9 @@ async def execute_v4_ask(
             )
 
         degraded = list(certification_metadata.get("degraded_sources", []))
+        effective_max_tokens = (
+            int(config.answer_max_tokens) if max_tokens is None else int(max_tokens)
+        )
         try:
             return await answer_from_results(
                 question=payload.question,
@@ -1054,16 +1155,14 @@ async def execute_v4_ask(
                 adapter=adapter,
                 degraded_sources=degraded,
                 expanded_texts=expanded_texts,
+                max_tokens=effective_max_tokens,
             )
         except LLMResponseError as exc:
             raise HTTPException(
                 status_code=503, detail=f"LLM provider returned malformed response: {exc}"
             ) from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"LLM provider unavailable: {type(exc).__name__}",
-            ) from exc
+            raise _provider_http_exception(exc) from exc
     finally:
         await _close_adapter(adapter)
 
@@ -1758,7 +1857,11 @@ def create_v4_router(
         except QueueRecordTooLargeError:
             raise HTTPException(status_code=413, detail="queue_record_too_large")
         except QueueOverCapacityError:
-            raise HTTPException(status_code=503, detail="queue_over_capacity")
+            raise HTTPException(
+                status_code=503,
+                detail="queue_over_capacity",
+                headers={"Retry-After": str(config.queue_retry_after_seconds)},
+            )
         except QueueUnavailableError:
             raise HTTPException(status_code=503, detail="queue_unavailable")
         if admission["outcome"] == "IN_PROGRESS":
@@ -2423,6 +2526,7 @@ def create_v4_router(
                     text=str(doc_text["text"]),
                     adapter=adapter,
                     context_token_budget=int(config.context_window_limit),
+                    max_output_tokens=int(config.answer_max_tokens),
                 )
             except DocumentTooLongToSummarizeError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2435,10 +2539,7 @@ def create_v4_router(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except Exception as exc:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"LLM provider unavailable: {type(exc).__name__}",
-                ) from exc
+                raise _provider_http_exception(exc) from exc
         finally:
             await _close_adapter(adapter)
 

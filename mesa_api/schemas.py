@@ -14,3 +14,8 @@ class ErrorResponse(BaseModel):
     retryable: bool = Field(
         default=False, description="Whether retrying unchanged may succeed later"
     )
+    retry_after: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Optional server-advised delay in seconds before retrying",
+    )
