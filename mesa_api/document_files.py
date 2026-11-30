@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from collections.abc import Iterator
 from pathlib import PurePath
@@ -84,6 +86,42 @@ def _xlsx(file: BinaryIO) -> Iterator[tuple[str, int, str | None]]:
         workbook.close()
 
 
+def _detect_csv_delimiter(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            if "," in line:
+                return ","
+            if ";" in line:
+                return ";"
+            if "\t" in line:
+                return "\t"
+            return ","
+    return ","
+
+
+def _csv(file: BinaryIO, sheet_name: str) -> Iterator[tuple[str, int, str | None]]:
+    raw = file.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise DocumentFileError("The CSV file exceeds 50 MB.")
+    raw = raw.removeprefix(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    delimiter = _detect_csv_delimiter(text)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    headers: list[str] | None = None
+    for number, values in enumerate(reader, start=1):
+        if not any(cell.strip() for cell in values):
+            continue
+        if headers is None:
+            headers = [cell.strip() for cell in values]
+            continue
+        pairs = (
+            f"{headers[i] if i < len(headers) and headers[i] else f'Column {i + 1}'}: {cell.strip()}"
+            for i, cell in enumerate(values)
+            if cell.strip()
+        )
+        yield "\n".join(pairs), number, sheet_name
+
+
 class _UdfTreeBuilder(ElementTree.TreeBuilder):
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
         raise DocumentFileError("Document type declarations are not supported in UDF.")
@@ -147,9 +185,9 @@ def extract_document_file_with_metadata(
     """Extract text, locations, and file-level metadata (e.g. PDF page counts)."""
     safe_name = _sanitize_upload_filename(filename)
     extension = PurePath(safe_name).suffix.lower()
-    if extension not in {".pdf", ".docx", ".udf", ".xlsx", ".txt", ".md"}:
+    if extension not in {".pdf", ".docx", ".udf", ".xlsx", ".csv", ".txt", ".md"}:
         raise DocumentFileError(
-            "Supported files are PDF, DOCX, UDF, XLSX, TXT, and MD."
+            "Supported files are PDF, DOCX, UDF, XLSX, CSV, TXT, and MD."
         )
     try:
         if extension in {".docx", ".xlsx", ".udf"}:
@@ -183,6 +221,12 @@ def extract_document_file_with_metadata(
             text, locations = _extract_segments(_xlsx(file))
             if not text:
                 raise DocumentFileError("The spreadsheet contains no data rows.")
+            return text, locations, {}
+        if extension == ".csv":
+            sheet_name = PurePath(safe_name).stem or "csv"
+            text, locations = _extract_segments(_csv(file, sheet_name))
+            if not text:
+                raise DocumentFileError("The CSV file contains no data rows.")
             return text, locations, {}
         if extension == ".docx":
             parts: list[str] = []

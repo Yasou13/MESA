@@ -506,8 +506,21 @@ class V4SearchResultItem(BaseModel):
     valid_to: str = ""
 
 
+class V4TextLocation(BaseModel):
+    """File coordinate covering a character sub-range of a document text response (D126)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    page: int | None = Field(default=None, ge=1)
+    sheet: str | None = None
+    row_start: int | None = Field(default=None, ge=1)
+    row_end: int | None = Field(default=None, ge=1)
+
+
 class V4DocumentTextResponse(BaseModel):
-    """Rebuilt text (or character slice) for one document revision (D96)."""
+    """Rebuilt text (or character slice) for one document revision (D96, D126)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -519,6 +532,7 @@ class V4DocumentTextResponse(BaseModel):
     start: int = Field(ge=0)
     end: int = Field(ge=0)
     text: str
+    locations: list[V4TextLocation] = Field(default_factory=list)
 
 
 class V4DocumentError(BaseModel):

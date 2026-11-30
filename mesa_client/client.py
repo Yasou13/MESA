@@ -1089,7 +1089,7 @@ class MesaV4Client(MesaClient):
         deadline: float = 600.0,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Upload a PDF, DOCX, UDF, XLSX, TXT, or Markdown file."""
+        """Upload a PDF, DOCX, UDF, XLSX, CSV, TXT, or Markdown file."""
         fields = _document_upload_fields(
             session_id=session_id, tenant_id=tenant_id, workspace_id=workspace_id,
             agent_id=agent_id, dataset_id=dataset_id, document_id=document_id,
@@ -1760,7 +1760,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
         deadline: float = 600.0,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Upload a PDF, DOCX, UDF, XLSX, TXT, or Markdown file."""
+        """Upload a PDF, DOCX, UDF, XLSX, CSV, TXT, or Markdown file."""
         fields = _document_upload_fields(
             session_id=session_id, tenant_id=tenant_id, workspace_id=workspace_id,
             agent_id=agent_id, dataset_id=dataset_id, document_id=document_id,

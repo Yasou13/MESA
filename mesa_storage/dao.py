@@ -35,7 +35,11 @@ from urllib.parse import urlsplit, urlunsplit
 import aiosqlite
 
 from mesa_storage import legal_rules
-from mesa_storage.document_locations import DocumentLocations, document_citation
+from mesa_storage.document_locations import (
+    DocumentLocations,
+    document_citation,
+    document_locations_for_range,
+)
 from mesa_storage.error_messages import format_failure_error
 from mesa_storage.legal_identity import (
     LegalEntityResolver,
@@ -1210,7 +1214,7 @@ class MemoryDAO:
                     db, tenant_id=tenant_id, kind="revision", external_id=revision_id
                 )
                 async with db.execute(
-                    "SELECT revision_id, revision_number, status "
+                    "SELECT revision_id, revision_number, status, source_locations_json "
                     "FROM document_revisions "
                     "WHERE tenant_id = ? AND document_id = ? AND revision_id = ?",
                     (tenant_id, physical_document, physical_revision),
@@ -1221,7 +1225,7 @@ class MemoryDAO:
                 external_revision_id = revision_id
             else:
                 async with db.execute(
-                    "SELECT revision_id, revision_number, status "
+                    "SELECT revision_id, revision_number, status, source_locations_json "
                     "FROM document_revisions "
                     "WHERE tenant_id = ? AND document_id = ? AND status = 'ACTIVE' "
                     "ORDER BY revision_number DESC LIMIT 1",
@@ -1256,6 +1260,22 @@ class MemoryDAO:
         slice_end = total_length if end is None else min(end, total_length)
         if slice_start > slice_end:
             slice_start = slice_end
+        raw_locations = rev_row["source_locations_json"]
+        parsed_locations: DocumentLocations = []
+        if raw_locations:
+            try:
+                loaded = json.loads(str(raw_locations))
+                if isinstance(loaded, list):
+                    parsed_locations = [
+                        (int(item[0]), int(item[1]), item[2])
+                        for item in loaded
+                        if isinstance(item, (list, tuple)) and len(item) == 3
+                    ]
+            except (TypeError, ValueError):
+                parsed_locations = []
+        range_locations = document_locations_for_range(
+            parsed_locations, slice_start, slice_end
+        )
         return {
             "document_id": external_document_id,
             "revision_id": external_revision_id,
@@ -1265,6 +1285,7 @@ class MemoryDAO:
             "start": slice_start,
             "end": slice_end,
             "text": full_text[slice_start:slice_end],
+            "locations": range_locations,
         }
 
     async def expand_v4_passages(
@@ -2158,17 +2179,44 @@ class MemoryDAO:
             )
             async with db.execute(
                 "SELECT di.external_id AS dataset_id, d.tenant_id, "
-                "wi.external_id AS workspace_id, d.name, d.status, d.created_at "
+                "wi.external_id AS workspace_id, d.name, d.status, d.created_at, "
+                "COALESCE(doc_stats.document_count, 0) AS document_count, "
+                "COALESCE(doc_stats.not_ready_count, 0) AS not_ready_count "
                 "FROM datasets d JOIN v4_catalog_identities di "
                 "ON di.tenant_id = d.tenant_id AND di.kind = 'dataset' "
                 "AND di.physical_id = d.dataset_id "
                 "JOIN v4_catalog_identities wi ON wi.tenant_id = d.tenant_id "
                 "AND wi.kind = 'workspace' AND wi.physical_id = d.workspace_id "
+                "LEFT JOIN ( "
+                "  SELECT doc.dataset_id, "
+                "  COUNT(*) AS document_count, "
+                "  SUM(CASE "
+                "    WHEN NOT EXISTS ( "
+                "      SELECT 1 FROM document_revisions r "
+                "      WHERE r.tenant_id = doc.tenant_id "
+                "        AND r.document_id = doc.document_id "
+                "        AND UPPER(r.status) = 'ACTIVE' "
+                "    ) OR EXISTS ( "
+                "      SELECT 1 FROM document_revisions r "
+                "      WHERE r.tenant_id = doc.tenant_id "
+                "        AND r.document_id = doc.document_id "
+                "        AND UPPER(r.status) = 'PENDING' "
+                "    ) THEN 1 ELSE 0 END) AS not_ready_count "
+                "  FROM documents doc "
+                "  WHERE doc.tenant_id = ? AND UPPER(doc.status) != 'PURGED' "
+                "  GROUP BY doc.dataset_id "
+                ") doc_stats ON doc_stats.dataset_id = d.dataset_id "
                 "WHERE d.tenant_id = ? AND d.workspace_id = ? "
                 "ORDER BY d.name, di.external_id",
-                (tenant_id, workspace_id),
+                (tenant_id, tenant_id, workspace_id),
             ) as cursor:
-                return [dict(row) for row in await cursor.fetchall()]
+                rows = []
+                for row in await cursor.fetchall():
+                    item = dict(row)
+                    item["document_count"] = int(item.get("document_count") or 0)
+                    item["not_ready_count"] = int(item.get("not_ready_count") or 0)
+                    rows.append(item)
+                return rows
 
     async def end_v4_session(self, session_id: str) -> bool:
         async with self._sql.transaction() as db:
