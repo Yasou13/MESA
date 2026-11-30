@@ -59,7 +59,7 @@ olur. Offline işletim prosedürü
 | `POST` | `/v4/catalog/workspaces` | Tenant `OWNER` | Tenant/workspace oluşturur |
 | `GET` | `/v4/catalog/workspaces` | Görünür kapsamda `READER` | Workspace listeler |
 | `POST` | `/v4/catalog/datasets` | Dataset/workspace `OWNER` | Dataset oluşturur |
-| `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler |
+| `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler (`document_count` ve `not_ready_count` dahil) |
 | `POST` | `/v4/catalog/documents` | Dataset `WRITER` | Document oluşturur |
 | `GET` | `/v4/catalog/documents` | Dataset `READER` | Document listeler |
 | `POST` | `/v4/catalog/revisions` | Dataset `WRITER` | Immutable revision oluşturur |
@@ -444,13 +444,14 @@ individual form fields. Sessionless uploads require dataset `WRITER` access and
 `SESSION_CREATE` for the `agent_id`.
 The response is the same HTTP 202 admission receipt as for text documents.
 
-Supported extensions are `.pdf`, `.docx`, `.udf`, `.xlsx`, `.txt`, and
-`.md`. PDF uses the existing text layer. DOCX preserves paragraph and table
-order. XLSX uses the first populated row of each sheet as headers and
-renders subsequent cells as `Header: value` lines using stored cell values.
-TXT and Markdown use UTF-8. The file limit is 50 MB and the extracted text
-limit is 5,000,000 UTF-8 bytes. Exceeding either limit returns HTTP 413.
-Unsupported, encrypted, malformed, and textless files return HTTP 422.
+Supported extensions are `.pdf`, `.docx`, `.udf`, `.xlsx`, `.csv`, `.txt`, and
+`.md`. PDF uses the existing text layer and records `page_count` and
+`empty_page_count`. DOCX preserves paragraph and table order. XLSX and CSV use
+the first populated row as headers and render subsequent cells as `Header: value`
+lines with 1-based row locations. TXT, CSV, and Markdown use UTF-8. The file
+limit is 50 MB and the extracted text limit is 5,000,000 UTF-8 bytes. Exceeding
+either limit returns HTTP 413. Unsupported, encrypted, malformed, and textless
+files return HTTP 422.
 
 ### Document status: `GET /v4/documents/{document_id}`
 
@@ -468,7 +469,10 @@ parameters `tenant_id`, `workspace_id`, and `dataset_id`. Requires dataset
 ### Document text: `GET /v4/documents/{document_id}/text`
 
 Returns a revision's full text (default: `ACTIVE`) or a character slice
-(`start` / `end`), rebuilt from `source_chunks` in ordinal order. Pass query
+(`start` / `end`), rebuilt from `source_chunks` in ordinal order, together with
+`locations`: a list of `{start, end, page, sheet, row_start, row_end}` entries
+covering the returned character range for PDF, XLSX, and CSV uploads (empty
+list when the revision has no file coordinates). Pass query
 parameters `tenant_id`, `workspace_id`, `dataset_id`, optional `revision_id`
 (including historical `SUPERSEDED` revisions), and optional `start` / `end`
 non-negative character offsets (`start <= end`). Requires dataset `READER`
@@ -481,8 +485,8 @@ Each search result and context source item carries stable citation fields:
 `span` (`{"start": int, "end": int}` character offsets inside the revision's
 full text so `text[span.start:span.end]` reproduces the passage). Chunks
 written through `/v4/memory/insert` carry `span` `0..len(chunk)`. PDF citations
-include a 1-based `page` number. XLSX citations include `sheet` and the
-inclusive 1-based `row_start` and `row_end` from the original workbook.
+include a 1-based `page` number. XLSX and CSV citations include `sheet` and the
+inclusive 1-based `row_start` and `row_end` from the original file.
 
 ### Versioned documents
 
