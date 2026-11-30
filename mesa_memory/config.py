@@ -560,6 +560,10 @@ class MesaConfig(BaseSettings):
         "auto", validation_alias="MESA_CHUNKING"
     )
     legal_rules_enabled: bool = Field(True, validation_alias="MESA_LEGAL_RULES_ENABLED")
+    keep_originals: bool = Field(True, validation_alias="MESA_KEEP_ORIGINALS")
+    original_max_mb: int = Field(
+        100, ge=1, le=2048, validation_alias="MESA_ORIGINAL_MAX_MB"
+    )
 
     # Hybrid retrieval parameters (Module 9).  V4 fuses independent
     # vector/lexical rankings with Reciprocal Rank Fusion; do not add

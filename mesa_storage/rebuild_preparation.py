@@ -23,7 +23,7 @@ from mesa_storage.repositories.operations import OperationRepositoryPort
 from mesa_storage.sqlite_engine import configure_sqlite_connection
 from mesa_storage.writer_lock import StorageWriterLock
 
-REBUILD_ALEMBIC_HEAD = "c2f3a4b5c6d7"
+REBUILD_ALEMBIC_HEAD = "d3a4b5c6d7e8"
 _ADMIN_TABLES = frozenset(
     {
         "system_operations",
