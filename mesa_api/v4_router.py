@@ -1038,7 +1038,8 @@ def _classify_provider_error(exc: Exception) -> tuple[str, float | None]:
         hints.append(str(exc_code).lower())
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
-        inner = body.get("error") if isinstance(body.get("error"), dict) else body
+        nested = body.get("error")
+        inner: dict[Any, Any] = nested if isinstance(nested, dict) else body
         for key in ("code", "type", "message"):
             val = inner.get(key)
             if val:

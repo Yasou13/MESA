@@ -18,7 +18,8 @@ from mesa_memory.config import MesaConfig, config, refresh_config_from_environme
 from tests.test_p1803_citation_span_and_text import _drain_work
 from tests.test_p1803_citation_span_and_text import span_runtime as span_runtime
 from tests.test_p1901_openai_compat_adapter import FakeOpenAIServer
-from tests.test_p1902_ask import _drain_all_work, ask_runtime as ask_runtime
+from tests.test_p1902_ask import _drain_all_work
+from tests.test_p1902_ask import ask_runtime as ask_runtime
 
 FIXTURES = Path(__file__).parent / "fixtures" / "document_upload"
 SCOPE = {"tenant_id": "t1", "workspace_id": "ws1", "dataset_id": "ds1"}
@@ -223,8 +224,8 @@ async def test_ask_and_summary_return_safe_provider_error_codes(
     expected_retryable: bool,
     expected_retry_after: float | None,
 ) -> None:
-    from http.server import BaseHTTPRequestHandler, HTTPServer
     import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
     class _HeaderAwareFakeOpenAI(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
