@@ -793,29 +793,8 @@ async def test_adaptive_planner_on_ask_and_context_with_d102_adapter(
             assert r_filtered.status_code == 200
             assert r_filtered.json()["not_found"] is True
 
-            # 4. Context route keeps F-16 fallback when extraction is off
-            session_id = await _start_session(client, rt["owner_headers"])
-            ctx_off = await client.get(
-                f"/v4/sessions/{session_id}/context",
-                headers=rt["owner_headers"],
-                params={
-                    "query": "fine amount",
-                    "retrieval_mode": "adaptive",
-                },
-            )
-            assert ctx_off.status_code == 200
-            assert (
-                ctx_off.json()["context_diagnostics"]["planner_status"]
-                == "planner_unavailable_fallback_single"
-            )
-
-        # 5. Context route adaptive planner runs on D102 adapter when extraction is enabled
-        async with d106_runtime(
-            llm_model="fake-llm",
-            llm_base_url=fake_llm.base_url,
-            extraction_enabled=True,
-        ) as rt:
-            client = rt["client"]
+            # 4. Context route runs the D102 adaptive planner whenever an LLM is configured (D122(e)),
+            # even when extraction is off.
             session_id = await _start_session(client, rt["owner_headers"])
             ctx_adapt = await client.get(
                 f"/v4/sessions/{session_id}/context",
@@ -830,6 +809,24 @@ async def test_adaptive_planner_on_ask_and_context_with_d102_adapter(
             assert "5000 lira" in ctx_body["context"]
             assert ctx_body["context_diagnostics"]["planner_status"] == "planner_expanded"
             assert ctx_body["context_diagnostics"]["retrieval_count"] == 2
+
+        # 5. Context route falls back cleanly when no LLM is configured
+        async with d106_runtime(llm_model="", llm_base_url="") as rt:
+            client = rt["client"]
+            session_id = await _start_session(client, rt["owner_headers"])
+            ctx_no_llm = await client.get(
+                f"/v4/sessions/{session_id}/context",
+                headers=rt["owner_headers"],
+                params={
+                    "query": "fine amount",
+                    "retrieval_mode": "adaptive",
+                },
+            )
+            assert ctx_no_llm.status_code == 200
+            assert (
+                ctx_no_llm.json()["context_diagnostics"]["planner_status"]
+                == "planner_unavailable_fallback_single"
+            )
 
 
 @pytest.mark.asyncio
