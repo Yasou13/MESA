@@ -1597,6 +1597,7 @@ class MemoryDAO:
             error_by_rev: dict[str, str] = {}
             active_proj_revs: set[str] = set()
 
+            page_stats_by_rev: dict[str, tuple[int, int]] = {}
             if physical_rev_ids:
                 rev_marks = ",".join("?" for _ in physical_rev_ids)
                 async with db.execute(
@@ -1631,31 +1632,39 @@ class MemoryDAO:
                             str(row[2] or ""),
                         )
 
-                # Fill validity dates from mutation metadata for pending revisions
-                # that have not projected assertions yet.
-                missing_temporal = [
-                    rid for rid in physical_rev_ids if rid not in temporal_by_rev
-                ]
-                if missing_temporal:
-                    miss_marks = ",".join("?" for _ in missing_temporal)
-                    async with db.execute(
-                        "SELECT revision_id, MIN(metadata_json) "
-                        "FROM memory_mutations "
-                        "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
-                        f"AND revision_id IN ({miss_marks}) "
-                        "GROUP BY revision_id",
-                        (tenant_id, physical_dataset, physical_document, *missing_temporal),
-                    ) as cursor:
-                        for row in await cursor.fetchall():
-                            try:
-                                meta = json.loads(str(row[1] or "{}"))
-                            except (TypeError, ValueError):
-                                meta = {}
-                            if isinstance(meta, dict):
-                                temporal_by_rev[str(row[0])] = (
+                # Fill validity dates (for pending revisions without assertions) and
+                # PDF page counts from mutation metadata in one pass.
+                async with db.execute(
+                    "SELECT revision_id, MIN(metadata_json) "
+                    "FROM memory_mutations "
+                    "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                    f"AND revision_id IN ({rev_marks}) "
+                    "GROUP BY revision_id",
+                    (tenant_id, physical_dataset, physical_document, *physical_rev_ids),
+                ) as cursor:
+                    for row in await cursor.fetchall():
+                        rev_key = str(row[0])
+                        try:
+                            meta = json.loads(str(row[1] or "{}"))
+                        except (TypeError, ValueError):
+                            meta = {}
+                        if isinstance(meta, dict):
+                            if rev_key not in temporal_by_rev:
+                                temporal_by_rev[rev_key] = (
                                     str(meta.get("valid_from") or ""),
                                     str(meta.get("valid_to") or ""),
                                 )
+                            pc = meta.get("page_count")
+                            epc = meta.get("empty_page_count")
+                            if (
+                                isinstance(pc, int)
+                                and not isinstance(pc, bool)
+                                and pc >= 0
+                                and isinstance(epc, int)
+                                and not isinstance(epc, bool)
+                                and epc >= 0
+                            ):
+                                page_stats_by_rev[rev_key] = (pc, epc)
 
                 async with db.execute(
                     "SELECT m.revision_id, "
@@ -1716,25 +1725,28 @@ class MemoryDAO:
             else:
                 stage = "admitted"
 
-            revisions_out.append(
-                {
-                    "revision_id": str(rev["revision_id"]),
-                    "revision_number": int(rev["revision_number"]),
-                    "status": rev_status,
-                    "valid_from": vf,
-                    "valid_to": vt,
-                    "supersedes_revision_id": (
-                        str(rev["ext_supersedes_id"])
-                        if rev.get("supersedes_revision_id")
-                        else None
-                    ),
-                    "created_at": str(rev["created_at"]),
-                    "stage": stage,
-                    "total_chunks": total_chunks,
-                    "chunks_by_state": counts,
-                    "error": error_obj,
-                }
-            )
+            rev_entry: dict[str, Any] = {
+                "revision_id": str(rev["revision_id"]),
+                "revision_number": int(rev["revision_number"]),
+                "status": rev_status,
+                "valid_from": vf,
+                "valid_to": vt,
+                "supersedes_revision_id": (
+                    str(rev["ext_supersedes_id"])
+                    if rev.get("supersedes_revision_id")
+                    else None
+                ),
+                "created_at": str(rev["created_at"]),
+                "stage": stage,
+                "total_chunks": total_chunks,
+                "chunks_by_state": counts,
+                "error": error_obj,
+            }
+            if phys_rev in page_stats_by_rev:
+                rev_entry["page_count"], rev_entry["empty_page_count"] = (
+                    page_stats_by_rev[phys_rev]
+                )
+            revisions_out.append(rev_entry)
 
         return {
             "document_id": external_document_id,

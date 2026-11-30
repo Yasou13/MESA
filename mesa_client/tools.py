@@ -175,7 +175,6 @@ def execute_tool_call(
         resolved_dataset = dataset_id or client.dataset_id
         resolved_agent = agent_id or client.agent_id
         v4 = client._client
-        client._ensure_scope()
     else:
         if not tenant_id or not workspace_id or not dataset_id:
             raise MesaValidationError(

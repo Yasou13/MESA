@@ -975,7 +975,11 @@ class MesaV4Client(MesaClient):
     def get_context(
         self,
         *,
-        session_id: str,
+        session_id: str | None = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        agent_id: str | None = None,
+        dataset_ids: list[str] | None = None,
         query: str = "",
         token_budget: int = 2048,
         jurisdiction: str | None = None,
@@ -990,7 +994,28 @@ class MesaV4Client(MesaClient):
             raise MesaValidationError(
                 "expand must be 'none', 'neighbors', or 'article'"
             )
-        params: dict[str, Any] = {
+        if session_id is not None:
+            params: dict[str, Any] = {
+                "query": query,
+                "token_budget": token_budget,
+                "jurisdiction": jurisdiction,
+                "valid_at": valid_at,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+            }
+            if retrieval_mode == "adaptive":
+                params["retrieval_mode"] = retrieval_mode
+            if expand != "none":
+                params["expand"] = expand
+            return self._request(
+                "GET",
+                f"/v4/sessions/{session_id}/context",
+                params=params,
+            )
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "workspace_id": workspace_id,
+            "dataset_ids": dataset_ids,
             "query": query,
             "token_budget": token_budget,
             "jurisdiction": jurisdiction,
@@ -998,14 +1023,16 @@ class MesaV4Client(MesaClient):
             "valid_from": valid_from,
             "valid_to": valid_to,
         }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
         if retrieval_mode == "adaptive":
-            params["retrieval_mode"] = retrieval_mode
+            payload["retrieval_mode"] = retrieval_mode
         if expand != "none":
-            params["expand"] = expand
+            payload["expand"] = expand
         return self._request(
-            "GET",
-            f"/v4/sessions/{session_id}/context",
-            params=params,
+            "POST",
+            "/v4/memory/context",
+            json=payload,
         )
 
     def add_document(
@@ -1619,7 +1646,11 @@ class AsyncMesaV4Client(AsyncMesaClient):
     async def get_context(
         self,
         *,
-        session_id: str,
+        session_id: str | None = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        agent_id: str | None = None,
+        dataset_ids: list[str] | None = None,
         query: str = "",
         token_budget: int = 2048,
         jurisdiction: str | None = None,
@@ -1634,7 +1665,28 @@ class AsyncMesaV4Client(AsyncMesaClient):
             raise MesaValidationError(
                 "expand must be 'none', 'neighbors', or 'article'"
             )
-        params: dict[str, Any] = {
+        if session_id is not None:
+            params: dict[str, Any] = {
+                "query": query,
+                "token_budget": token_budget,
+                "jurisdiction": jurisdiction,
+                "valid_at": valid_at,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+            }
+            if retrieval_mode == "adaptive":
+                params["retrieval_mode"] = retrieval_mode
+            if expand != "none":
+                params["expand"] = expand
+            return await self._request(
+                "GET",
+                f"/v4/sessions/{session_id}/context",
+                params=params,
+            )
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "workspace_id": workspace_id,
+            "dataset_ids": dataset_ids,
             "query": query,
             "token_budget": token_budget,
             "jurisdiction": jurisdiction,
@@ -1642,14 +1694,16 @@ class AsyncMesaV4Client(AsyncMesaClient):
             "valid_from": valid_from,
             "valid_to": valid_to,
         }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
         if retrieval_mode == "adaptive":
-            params["retrieval_mode"] = retrieval_mode
+            payload["retrieval_mode"] = retrieval_mode
         if expand != "none":
-            params["expand"] = expand
+            payload["expand"] = expand
         return await self._request(
-            "GET",
-            f"/v4/sessions/{session_id}/context",
-            params=params,
+            "POST",
+            "/v4/memory/context",
+            json=payload,
         )
 
     async def add_document(
@@ -2090,17 +2144,30 @@ class Mesa:
         valid_from: str | None = None,
         valid_to: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Search memory within the active dataset session."""
-        session_id = self._ensure_session()
-        resp = self._client.search(
-            session_id=session_id,
-            query=query,
-            document_ids=document_ids,
-            limit=limit,
-            valid_at=valid_at,
-            valid_from=valid_from,
-            valid_to=valid_to,
-        )
+        """Search memory within the active dataset without mutating scope or sessions."""
+        if self._session_id is not None:
+            resp = self._client.search(
+                session_id=self._session_id,
+                query=query,
+                document_ids=document_ids,
+                limit=limit,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+            )
+        else:
+            resp = self._client.search(
+                tenant_id=self.tenant_id,
+                workspace_id=self.workspace_id,
+                agent_id=self.agent_id,
+                dataset_ids=[self.dataset_id],
+                query=query,
+                document_ids=document_ids,
+                limit=limit,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+            )
         if isinstance(resp, dict):
             return list(resp.get("results", []))
         return list(resp)
@@ -2118,7 +2185,6 @@ class Mesa:
         retrieval_mode: Literal["single", "adaptive"] = "single",
     ) -> dict[str, Any]:
         """Ask a grounded question over the active local dataset (D103)."""
-        self._ensure_scope()
         return self._client.ask(
             question=question,
             tenant_id=self.tenant_id,
@@ -2146,17 +2212,31 @@ class Mesa:
         expand: Literal["none", "neighbors", "article"] = "none",
     ) -> str:
         """Return the wrapped context evidence for the given query."""
-        session_id = self._ensure_session()
-        resp = self._client.get_context(
-            session_id=session_id,
-            query=query,
-            token_budget=max_tokens,
-            valid_at=valid_at,
-            valid_from=valid_from,
-            valid_to=valid_to,
-            retrieval_mode=retrieval_mode,
-            expand=expand,
-        )
+        if self._session_id is not None:
+            resp = self._client.get_context(
+                session_id=self._session_id,
+                query=query,
+                token_budget=max_tokens,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+                retrieval_mode=retrieval_mode,
+                expand=expand,
+            )
+        else:
+            resp = self._client.get_context(
+                tenant_id=self.tenant_id,
+                workspace_id=self.workspace_id,
+                agent_id=self.agent_id,
+                dataset_ids=[self.dataset_id],
+                query=query,
+                token_budget=max_tokens,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+                retrieval_mode=retrieval_mode,
+                expand=expand,
+            )
         return str(resp.get("context", ""))
 
     def get_document(self, document_id: str) -> dict[str, Any]:
