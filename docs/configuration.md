@@ -272,6 +272,8 @@ See `mesa_memory/config.py` and `MesaConfig` for field declarations.
 | `rrf_assertion_weight` | `MESA_RRF_ASSERTION_WEIGHT` | `0.0` |
 | `search_scope_cache` | `MESA_SEARCH_SCOPE_CACHE` | `True` |
 | `chunking` | `MESA_CHUNKING` | `'auto'` |
+| `keep_originals` | `MESA_KEEP_ORIGINALS` | `True` |
+| `original_max_mb` | `MESA_ORIGINAL_MAX_MB` | `100` |
 | `rerank_model` | `MESA_RERANK_MODEL` | `'BAAI/bge-reranker-v2-m3'` |
 | `rerank_depth` | `MESA_RERANK_DEPTH` | `50` |
 | `v4_rebuild_enabled` | `MESA_V4_REBUILD_ENABLED` | `False` |

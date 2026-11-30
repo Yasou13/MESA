@@ -449,15 +449,32 @@ Supported extensions are `.pdf`, `.docx`, `.udf`, `.xlsx`, `.csv`, `.txt`, and
 `empty_page_count`. DOCX preserves paragraph and table order. XLSX and CSV use
 the first populated row as headers and render subsequent cells as `Header: value`
 lines with 1-based row locations. TXT, CSV, and Markdown use UTF-8. The file
-limit is 50 MB and the extracted text limit is 5,000,000 UTF-8 bytes. Exceeding
-either limit returns HTTP 413. Unsupported, encrypted, malformed, and textless
-files return HTTP 422.
+limit is 50 MB and the extracted text limit is 5,000,000 UTF-8 bytes. When
+`MESA_KEEP_ORIGINALS=true` (the default), Core stores each uploaded file's
+original bytes content-addressed by SHA-256 under the storage root (up to
+`MESA_ORIGINAL_MAX_MB`, default `100` MB). Exceeding any size limit returns
+HTTP 413. Unsupported, encrypted, malformed, and textless files return HTTP 422.
+
+### Document original file: `GET /v4/documents/{document_id}/original`
+
+Streams the retained original uploaded bytes for a revision (default: `ACTIVE`,
+or specify `revision_id`) with its stored `Content-Type`, attachment
+`Content-Disposition`, `X-Content-Type-Options: nosniff`, `ETag`, and
+`X-MESA-Original-SHA256`. Pass query parameters `tenant_id`, `workspace_id`,
+`dataset_id`, and optional `revision_id`. Requires dataset `READER` role.
+Text-only ingests and uploads made with `MESA_KEEP_ORIGINALS=false` have no
+original and return HTTP 404. Purged documents return HTTP 409, and purging a
+document removes its original blob from disk once no other revision references
+the same SHA-256. Original blobs are included in offline backups, restores, and
+projection rebuilds.
 
 ### Document status: `GET /v4/documents/{document_id}`
 
 Returns document metadata (`document_id`, `tenant_id`, `dataset_id`, `title`,
-`status`, `created_at`) and every revision with its `status`, validity dates
-(`valid_from`, `valid_to`), chunk counts by state (`total_chunks`,
+`status`, `has_original`, `created_at`) and every revision with its `status`,
+validity dates (`valid_from`, `valid_to`), `has_original` (plus optional
+`original_filename`, `original_content_type`, `original_size_bytes`, and
+`original_sha256` when retained), chunk counts by state (`total_chunks`,
 `chunks_by_state`), high-level `stage` (one of `admitted`, `processing`,
 `indexed`, `active`, `failed`, `superseded`), and, when failed,
 `error: {"code": ..., "message": ...}` carrying a plain-English message mapped
