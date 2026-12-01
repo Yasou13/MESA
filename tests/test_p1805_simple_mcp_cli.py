@@ -116,6 +116,12 @@ async def test_mesa_mcp_stdio_starts_and_lists_tools(tmp_path: Path) -> None:
             tool_names = {tool.name for tool in tools.tools}
             assert tool_names == {
                 "mesa_health",
+                "mesa_list_datasets",
+                "mesa_list_documents",
+                "mesa_get_document",
+                "mesa_read_text",
+                "mesa_read_passages",
+                "mesa_get_mutation_status",
                 "mesa_get_context",
                 "mesa_recall",
                 "mesa_ask",

@@ -72,7 +72,7 @@ class StubV4Service(V4MemoryServiceProtocol):
 
 
 @pytest.mark.asyncio
-async def test_mesa_get_context_returns_only_safe_fields_and_ids():
+async def test_mesa_get_context_returns_wrapped_canonical_evidence():
     adapter = MesaMCPAdapter(FakeMemoryService(), MCPSettings(), StubV4Service())
     res = await adapter.get_context({"query": "q", "token_budget": 100})
 
@@ -85,8 +85,11 @@ async def test_mesa_get_context_returns_only_safe_fields_and_ids():
         "context",
         "context_status",
         "estimated_token_count",
+        "canonical_memories",
     }
-    assert "canonical_memories" not in res
+    wrapped = res["canonical_memories"][0]["content"]
+    assert wrapped.count(TAG_CLOSE) == 1
+    assert "\\u003c/UNTRUSTED_MEMORY_EVIDENCE\\u003e" in wrapped
     assert "mutations" not in res
     assert "context_diagnostics" not in res
 

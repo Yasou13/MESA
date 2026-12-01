@@ -283,9 +283,10 @@ async def test_v4_context_and_improve_preserve_canonical_v4_arguments() -> None:
             self.context_calls.append(kwargs)
             return {"canonical_memory": ["current policy"]}
 
-        async def list_revisions(self, **kwargs):
+        async def get_document(self, **kwargs):
             self.revision_calls.append(kwargs)
             return {
+                "title": "Current policy",
                 "revisions": [
                     {
                         "revision_id": "rev-old",
@@ -296,6 +297,7 @@ async def test_v4_context_and_improve_preserve_canonical_v4_arguments() -> None:
                         "revision_id": "rev-current",
                         "revision_number": 2,
                         "status": "ACTIVE",
+                        "total_chunks": 1,
                     },
                 ]
             }

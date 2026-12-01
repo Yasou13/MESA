@@ -14,6 +14,23 @@ class V4MemoryServiceProtocol(Protocol):
 
     async def v4_remember(self, **kwargs: Any) -> dict[str, Any]: ...
 
+    async def v4_list_datasets(self) -> dict[str, Any]: ...
+
+    async def v4_list_documents(self, dataset_id: str | None) -> dict[str, Any]: ...
+
+    async def v4_get_document(
+        self, dataset_id: str | None, document_id: str
+    ) -> dict[str, Any]: ...
+
+    async def v4_read_text(
+        self,
+        dataset_id: str | None,
+        document_id: str,
+        revision_id: str,
+        start: int,
+        end: int,
+    ) -> dict[str, Any]: ...
+
     async def v4_mutation_status(self, mutation_id: str) -> dict[str, Any]: ...
 
     async def v4_recall(self, **kwargs: Any) -> list[dict[str, Any]]: ...

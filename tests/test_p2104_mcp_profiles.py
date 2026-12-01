@@ -51,6 +51,12 @@ async def test_profile_lists_and_enforces_the_same_tools(profile, hidden):
             == {
                 "mesa_health",
                 "mesa_recall",
+                "mesa_list_datasets",
+                "mesa_list_documents",
+                "mesa_get_document",
+                "mesa_read_text",
+                "mesa_read_passages",
+                "mesa_get_mutation_status",
                 "mesa_get_context",
                 "mesa_ask",
                 "mesa_summarize",

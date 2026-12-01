@@ -45,6 +45,12 @@ def test_mcp_default_base_url_has_no_version_suffix() -> None:
 def test_mcp_declares_the_profile_tool_set() -> None:
     assert {tool.name for tool in _tools()} == {
         "mesa_health",
+        "mesa_list_datasets",
+        "mesa_list_documents",
+        "mesa_get_document",
+        "mesa_read_text",
+        "mesa_read_passages",
+        "mesa_get_mutation_status",
         "mesa_get_context",
         "mesa_remember",
         "mesa_recall",

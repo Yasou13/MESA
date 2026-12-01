@@ -152,6 +152,12 @@ async def test_mcp_improve_admits_searchable_canonical_correction():
     )
     service = MesaHttpV4Service(settings)
     client = AsyncMock()
+    client.get_document.return_value = {
+        "title": "Database",
+        "revisions": [{
+            "revision_id": "rev_old", "status": "ACTIVE", "revision_number": 1, "total_chunks": 1,
+        }],
+    }
     client.start_session.return_value = {"session_id": "session_conv"}
     client.insert.return_value = {"status": "accepted", "mutation_id": "mut_corr"}
     service._http_client = client
@@ -172,7 +178,7 @@ async def test_mcp_improve_admits_searchable_canonical_correction():
         document_id="doc_corr",
         revision_id="rev_corr",
         chunk_id="chunk_corr",
-        title="Correction doc_corr",
+        title="Database",
         source_ref="mcp_correction",
         content="Database PostgreSQL",
         evidence_span="",
@@ -237,7 +243,7 @@ async def test_mcp_adapter_preserves_canonical_context_and_write_semantics():
         {"query": "Which database?", "token_budget": 100, "jurisdiction": "TR"}
     )
     assert context["context"] == "Database PostgreSQL"
-    assert "canonical_memories" not in context
+    assert context["canonical_memories"] == [{"memory_id": "m1"}]
     v4.v4_context.assert_awaited_once_with(
         dataset_id=None,
         query="Which database?",
@@ -293,12 +299,14 @@ async def test_mcp_improve_discovers_latest_revision_and_is_retry_stable():
     )
     service = MesaHttpV4Service(settings)
     client = AsyncMock()
-    client.list_revisions.return_value = {
+    client.get_document.return_value = {
+        "title": "Database",
         "revisions": [
             {
                 "revision_id": "rev_sqlite",
                 "revision_number": 4,
                 "status": "ACTIVE",
+                "total_chunks": 1,
             }
         ]
     }

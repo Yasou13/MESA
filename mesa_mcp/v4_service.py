@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from typing import Any
@@ -20,9 +21,11 @@ class RecallResults(list):
         self,
         items: list[dict[str, Any]],
         degraded_sources: list[str] | None = None,
+        has_more: bool = False,
     ) -> None:
         super().__init__(items)
         self.degraded_sources = list(degraded_sources or [])
+        self.has_more = has_more
 
 
 class MesaHttpV4Service:
@@ -285,6 +288,60 @@ class MesaHttpV4Service:
         except Exception as exc:
             raise _map_exception(exc) from exc
 
+    def _read_scope(self, dataset_id: str | None = None) -> dict[str, str]:
+        return {
+            "tenant_id": self._settings.default_tenant_id,
+            "workspace_id": self._settings.default_workspace_id,
+            "dataset_id": dataset_id or self._settings.default_dataset_id,
+        }
+
+    async def v4_list_datasets(self) -> dict[str, Any]:
+        scope = self._read_scope()
+        del scope["dataset_id"]
+        try:
+            return await self._http_client.list_datasets(**scope)
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_list_documents(self, dataset_id: str | None) -> dict[str, Any]:
+        try:
+            return await self._http_client.list_documents(
+                **self._read_scope(dataset_id)
+            )
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_get_document(
+        self, dataset_id: str | None, document_id: str
+    ) -> dict[str, Any]:
+        try:
+            return await self._http_client.get_document(
+                **self._read_scope(dataset_id), document_id=document_id
+            )
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_read_text(
+        self,
+        dataset_id: str | None,
+        document_id: str,
+        revision_id: str,
+        start: int,
+        end: int,
+    ) -> dict[str, Any]:
+        scope = self._read_scope(dataset_id)
+        try:
+            result = await self._http_client.get_document_text(
+                **scope,
+                document_id=document_id,
+                revision_id=revision_id,
+                start=start,
+                end=end,
+            )
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+        return {"dataset_id": scope["dataset_id"], **result}
+
     async def v4_mutation_status(self, mutation_id: str) -> dict[str, Any]:
         """Return the durable V4 mutation state for an admitted write."""
         try:
@@ -304,10 +361,11 @@ class MesaHttpV4Service:
             kwargs.get("agent_id") or kwargs.get("actor_id") or self._settings.actor_id
         )
         client = self._http_client
+        limit = kwargs.get("limit") or self._settings.search_default_limit
         search_arguments: dict[str, Any] = {
             "query": kwargs["query"],
             "dataset_ids": effective_datasets,
-            "limit": kwargs.get("limit") or self._settings.search_default_limit,
+            "limit": limit + 1,
         }
         search_arguments.update(
             {
@@ -331,10 +389,48 @@ class MesaHttpV4Service:
             )
         except Exception as exc:
             raise _map_exception(exc) from exc
+        results = resp.get("results", [])
+        hits = [_typed_result(item) for item in results[:limit]]
+        await self._add_search_titles(hits, tenant_id, workspace_id)
         return RecallResults(
-            [_typed_result(item) for item in resp.get("results", [])],
+            hits,
             degraded_sources=resp.get("degraded_sources", []),
+            has_more=len(results) > limit,
         )
+
+    async def _add_search_titles(
+        self, hits: list[dict[str, Any]], tenant_id: str, workspace_id: str
+    ) -> None:
+        by_document: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for hit in hits:
+            if not hit.get("title") and hit.get("dataset_id") and hit.get("document_id"):
+                key = (hit["dataset_id"], hit["document_id"])
+                by_document.setdefault(key, []).append(hit)
+        if not by_document:
+            return
+
+        # Core search includes source IDs. Resolve each missing title once,
+        # using the same key, tenant and workspace as the search.
+        semaphore = asyncio.Semaphore(6)
+
+        async def update_title(dataset_id: str, document_id: str) -> None:
+            async with semaphore:
+                try:
+                    doc = await self._http_client.get_document(
+                        tenant_id=tenant_id, workspace_id=workspace_id,
+                        dataset_id=dataset_id, document_id=document_id,
+                    )
+                except MesaAPIError as exc:
+                    if exc.status_code == 404:
+                        return  # A source can be purged after search.
+                    raise
+                for hit in by_document[dataset_id, document_id]:
+                    hit["title"] = doc.get("title")
+
+        try:
+            await asyncio.gather(*(update_title(*key) for key in by_document))
+        except Exception as exc:
+            raise _map_exception(exc) from exc
 
     async def v4_ask(self, **kwargs: Any) -> dict[str, Any]:
         """Answer a question through POST /v4/ask (D103)."""
@@ -462,43 +558,54 @@ class MesaHttpV4Service:
         chunk_id = kwargs.get("chunk_id") or f"chunk_{identity_seed}"
 
         client = self._http_client
-        supersedes_revision_id = kwargs.get("supersedes_revision_id")
-        revision_number = kwargs.get("revision_number")
-        latest: dict[str, Any] | None = None
-        revisions: list[dict[str, Any]] = []
-        if supersedes_revision_id is None:
-            try:
-                revision_response = await client.list_revisions(
-                    tenant_id=tenant_id,
-                    workspace_id=workspace_id,
-                    dataset_id=dataset_id,
-                    document_id=document_id,
-                )
-            except Exception as exc:
-                raise _map_exception(exc) from exc
-            revisions = [
-                item
-                for item in revision_response.get("revisions", [])
-                if isinstance(item, dict)
-            ]
-            latest = max(
-                (item for item in revisions if item.get("status") == "ACTIVE"),
-                key=lambda item: int(item.get("revision_number", 0)),
-                default=None,
+        try:
+            document = await client.get_document(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_id=dataset_id,
+                document_id=document_id,
             )
-            if latest is not None:
-                supersedes_revision_id = latest.get("revision_id")
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+        revisions = {item["revision_id"]: item for item in document["revisions"]}
+        existing = revisions.get(revision_id)
+        latest = max(
+            (item for item in revisions.values() if item["status"] == "ACTIVE"),
+            key=lambda item: item["revision_number"],
+            default=None,
+        )
+        supersedes_revision_id = kwargs.get("supersedes_revision_id")
+        if existing is not None:
+            # Keep the original target and revision number on idempotent retries.
+            if supersedes_revision_id and supersedes_revision_id != existing.get(
+                "supersedes_revision_id"
+            ):
+                raise MCPError(
+                    "CONFLICT",
+                    "The requested revision was created with a different predecessor.",
+                )
+            supersedes_revision_id = existing.get("supersedes_revision_id")
+        elif not supersedes_revision_id and latest is not None:
+            supersedes_revision_id = latest["revision_id"]
+
+        target = revisions.get(supersedes_revision_id)
+        if target is None or target.get("total_chunks") != 1:
+            raise MCPError(
+                "UNSAFE_REVISION",
+                "Improve requires a single-chunk source revision. Use document ingestion to replace the full document.",
+            )
+        if existing is None and target["status"] != "ACTIVE":
+            raise MCPError(
+                "CONFLICT", "The selected revision is no longer the active head."
+            )
+        revision_number = kwargs.get("revision_number")
         if revision_number is None:
             revision_number = (
-                max(
-                    (int(item.get("revision_number", 0)) for item in revisions),
-                    default=0,
-                )
-                + 1
+                existing["revision_number"]
+                if existing is not None
+                else max(item["revision_number"] for item in revisions.values()) + 1
             )
-            if not revisions and supersedes_revision_id:
-                revision_number = 2
-        revision_number = int(revision_number)
         session_id = await self._get_session_id(
             client,
             dataset_id,
@@ -513,7 +620,7 @@ class MesaHttpV4Service:
                 document_id=document_id,
                 revision_id=revision_id,
                 chunk_id=chunk_id,
-                title=kwargs.get("title", f"Correction {document_id}"),
+                title=kwargs.get("title") or document["title"],
                 source_ref=kwargs.get("source_ref", "mcp_correction"),
                 content=content,
                 evidence_span=kwargs.get("evidence_span", ""),
@@ -624,7 +731,7 @@ def _typed_result(item: dict[str, Any]) -> dict[str, Any]:
         "span": span,
         **{
             key: item.get(key, primary_assertion.get(key))
-            for key in ("page", "sheet", "row_start", "row_end")
+            for key in ("page", "sheet", "row_start", "row_end", "dataset_id", "title")
             if item.get(key, primary_assertion.get(key)) is not None
         },
         "valid_from": str(valid_from or ""),
@@ -655,6 +762,11 @@ def _typed_result(item: dict[str, Any]) -> dict[str, Any]:
         or item.get("final_score")
         or item.get("rrf_score", 0.0),
         "provenance": provenance,
+        **(
+            {"legal_items": item["retrieval_provenance"]["legal_items"]}
+            if "legal_items" in (item.get("retrieval_provenance") or {})
+            else {}
+        ),
     }
 
 

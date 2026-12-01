@@ -14,7 +14,13 @@ from mcp.server.stdio import stdio_server
 
 from mesa_client import RECOMMENDED_SYSTEM_PROMPT
 
-from .adapter import MesaMCPAdapter
+from .adapter import (
+    MAX_DOCUMENTS_PAGE,
+    MAX_PASSAGES,
+    MAX_RECALL_LIMIT,
+    MAX_TEXT_CHARS,
+    MesaMCPAdapter,
+)
 from .configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
 from .confirmation import confirm_destructive_call
 from .errors import MCPError
@@ -54,6 +60,12 @@ def create_mcp_server(
     ) -> types.CallToolResult:
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "mesa_get_context": adapter.get_context,
+            "mesa_list_datasets": adapter.mesa_list_datasets,
+            "mesa_list_documents": adapter.mesa_list_documents,
+            "mesa_get_document": adapter.mesa_get_document,
+            "mesa_read_text": adapter.mesa_read_text,
+            "mesa_read_passages": adapter.mesa_read_passages,
+            "mesa_get_mutation_status": adapter.mesa_get_mutation_status,
             "mesa_remember": adapter.mesa_remember,
             "mesa_recall": adapter.mesa_recall,
             "mesa_ask": adapter.mesa_ask,
@@ -124,18 +136,95 @@ def create_application() -> tuple[Server, MCPSettings]:
 
 def _tools() -> list[types.Tool]:
     destructive = types.ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+    public_id = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[a-zA-Z0-9._-]+$",
+    }
+    source_id = {"type": "string", "minLength": 1, "maxLength": 256}
     mutation_schema = {
         "type": "object",
-        "properties": {
-            "mutation_id": {"type": "string", "minLength": 1, "maxLength": 256}
-        },
+        "properties": {"mutation_id": public_id},
         "required": ["mutation_id"],
+    }
+    document_fields = {"dataset_id": public_id, "document_id": source_id}
+    span_schema = {
+        "type": "object",
+        "properties": {
+            **document_fields,
+            "revision_id": source_id,
+            "start": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1},
+            "end": {"type": "integer", "minimum": 1, "maximum": 2**53 - 1},
+            "context_chars": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_TEXT_CHARS,
+            },
+        },
+        "required": ["document_id", "revision_id", "start", "end"],
     }
     return [
         types.Tool(
             name="mesa_health",
             description="Check whether the local MESA MCP server and its MESA service are ready. Never returns credentials.",
             inputSchema={"type": "object", "properties": {}},
+        ),
+        types.Tool(
+            name="mesa_list_datasets",
+            description="List datasets visible in the configured workspace.",
+            inputSchema={"type": "object", "properties": {}},
+        ),
+        types.Tool(
+            name="mesa_list_documents",
+            description="List documents in a dataset with limit and offset pagination.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "dataset_id": public_id,
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_DOCUMENTS_PAGE,
+                    },
+                    "offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1},
+                },
+            },
+        ),
+        types.Tool(
+            name="mesa_get_document",
+            description="Get a document's status, revisions, validity and file availability.",
+            inputSchema={
+                "type": "object",
+                "properties": document_fields,
+                "required": ["document_id"],
+            },
+        ),
+        types.Tool(
+            name="mesa_read_text",
+            description="Open an exact revision range, with optional surrounding text and file locations.",
+            inputSchema=span_schema,
+        ),
+        types.Tool(
+            name="mesa_read_passages",
+            description="Open up to ten cited ranges in one call.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "passages": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_PASSAGES,
+                        "items": span_schema,
+                    }
+                },
+                "required": ["passages"],
+            },
+        ),
+        types.Tool(
+            name="mesa_get_mutation_status",
+            description="Check whether a memory write committed or failed.",
+            inputSchema=mutation_schema,
         ),
         types.Tool(
             name="mesa_get_context",
@@ -224,7 +313,11 @@ def _tools() -> list[types.Tool]:
                         },
                     },
                     "query": {"type": "string", "maxLength": 2000},
-                    "limit": {"type": "integer"},
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_RECALL_LIMIT,
+                    },
                     "jurisdiction": {"type": "string", "maxLength": 256},
                     "valid_at": {"type": "string"},
                     "valid_from": {"type": "string"},
@@ -377,10 +470,16 @@ def _tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "dataset_id": {
-                        "type": "string", "minLength": 1, "maxLength": 128,
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
                         "pattern": "^[a-zA-Z0-9._-]+$",
                     },
-                    "dataset_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "dataset_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                    },
                 },
                 "required": ["dataset_id"],
             },
