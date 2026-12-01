@@ -172,9 +172,8 @@ class MesaMCPAdapter:
                 "INVALID_ARGUMENT",
                 "document_ids must be a list of 1 to 64 document identifiers",
             )
-        use_session = arguments.get("use_session")
-        if use_session is not None and not isinstance(use_session, bool):
-            raise MCPError("INVALID_ARGUMENT", "use_session must be a boolean")
+        if arguments.get("use_session") not in (None, False):
+            raise MCPError("INVALID_ARGUMENT", "This tool uses sessionless reads.")
         query = _required_string(arguments, "query", max_length=_MAX_QUERY_LENGTH)
         recall_kwargs: dict[str, Any] = {
             "dataset_id": dataset_id,
@@ -189,8 +188,6 @@ class MesaMCPAdapter:
             recall_kwargs["dataset_ids"] = dataset_ids
         if document_ids is not None:
             recall_kwargs["document_ids"] = document_ids
-        if use_session is not None:
-            recall_kwargs["use_session"] = use_session
         raw = await self._v4_service.v4_recall(**recall_kwargs)
         if isinstance(raw, dict):
             raw_results = raw.get("results", [])
@@ -275,9 +272,8 @@ class MesaMCPAdapter:
             raise MCPError(
                 "INVALID_ARGUMENT", "retrieval_mode must be 'single' or 'adaptive'"
             )
-        use_session = arguments.get("use_session")
-        if use_session is not None and not isinstance(use_session, bool):
-            raise MCPError("INVALID_ARGUMENT", "use_session must be a boolean")
+        if arguments.get("use_session") not in (None, False):
+            raise MCPError("INVALID_ARGUMENT", "This tool uses sessionless reads.")
         ask_kwargs: dict[str, Any] = {
             "question": question,
             "dataset_id": dataset_id,
@@ -293,8 +289,6 @@ class MesaMCPAdapter:
             ask_kwargs["dataset_ids"] = dataset_ids
         if document_ids is not None:
             ask_kwargs["document_ids"] = document_ids
-        if use_session is not None:
-            ask_kwargs["use_session"] = use_session
         return await self._v4_service.v4_ask(**ask_kwargs)
 
     async def mesa_summarize(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -357,6 +351,28 @@ class MesaMCPAdapter:
         document_id = _required_string(arguments, "document_id", max_length=256)
         return await self._v4_service.v4_forget(
             dataset_id=dataset_id, document_id=document_id
+        )
+
+    async def mesa_rollback(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self._v4_service:
+            raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
+        return await self._v4_service.v4_rollback(
+            _required_string(arguments, "mutation_id", max_length=256)
+        )
+
+    async def mesa_replay(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self._v4_service:
+            raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
+        return await self._v4_service.v4_replay(
+            _required_string(arguments, "mutation_id", max_length=256)
+        )
+
+    async def mesa_create_dataset(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self._v4_service:
+            raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
+        return await self._v4_service.v4_create_dataset(
+            _required_string(arguments, "dataset_id", max_length=128),
+            arguments.get("dataset_name"),
         )
 
 

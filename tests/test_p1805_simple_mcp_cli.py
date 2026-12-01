@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tomllib
@@ -17,7 +18,11 @@ from mcp.client.stdio import stdio_client
 from mesa_mcp import cli
 from mesa_mcp.configuration import MCPSettings
 from mesa_mcp.gateway.app import create_gateway_app
-from mesa_mcp.local_cli import MCP_CONFIG_CLIENTS, handle_local_command
+from mesa_mcp.local_cli import (
+    MCP_CONFIG_CLIENTS,
+    handle_local_command,
+    provision_credentials,
+)
 
 
 def test_mesa_help_lists_only_kept_commands() -> None:
@@ -51,21 +56,10 @@ def test_mesa_mcp_config_prints_valid_snippet_without_writing_files(
     client_name: str, tmp_path: Path, monkeypatch, capsys
 ) -> None:
     mesa_home = tmp_path / "mesa_home"
-    mesa_home.mkdir()
+    owner = asyncio.run(provision_credentials(mesa_home, mesa_home / "data", 8123))
     creds_path = mesa_home / "credentials.json"
-    creds_path.write_text(
-        json.dumps(
-            {
-                "base_url": "http://127.0.0.1:8123",
-                "api_key": "test-local-key",
-                "tenant_id": "local",
-                "workspace_id": "default",
-                "dataset_id": "default",
-                "agent_id": "local-agent",
-            }
-        ),
-        encoding="utf-8",
-    )
+    original_credentials = creds_path.read_bytes()
+    capsys.readouterr()
     workdir = tmp_path / "empty_cwd"
     workdir.mkdir()
     monkeypatch.setenv("MESA_HOME", str(mesa_home))
@@ -75,10 +69,9 @@ def test_mesa_mcp_config_prints_valid_snippet_without_writing_files(
     handle_local_command(args)
 
     captured = capsys.readouterr()
-    assert "plaintext" in captured.err.lower()
-    # Must never write any file into cwd or extra files into MESA_HOME.
     assert list(workdir.iterdir()) == []
-    assert [p.name for p in mesa_home.iterdir()] == ["credentials.json"]
+    assert creds_path.read_bytes() == original_credentials
+    assert owner["api_key"] not in captured.out
 
     if client_name == "codex":
         parsed = tomllib.loads(captured.out)
@@ -92,7 +85,9 @@ def test_mesa_mcp_config_prints_valid_snippet_without_writing_files(
     assert Path(server["command"]).name == "mesa-mcp"
     assert server["args"] == []
     assert server["env"]["MESA_BASE_URL"] == "http://127.0.0.1:8123"
-    assert server["env"]["MESA_API_KEY"] == "test-local-key"
+    assert "MESA_API_KEY" not in server["env"]
+    assert server["env"]["MESA_MCP_PROFILE"] == "read"
+    assert server["env"]["MESA_HOME"] == str(mesa_home)
     assert server["env"]["MESA_TENANT_ID"] == "local"
     assert server["env"]["MESA_WORKSPACE_ID"] == "default"
     assert server["env"]["MESA_DATASET_ID"] == "default"
@@ -109,7 +104,7 @@ async def test_mesa_mcp_stdio_starts_and_lists_tools(tmp_path: Path) -> None:
             "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
             "MESA_BASE_URL": "http://127.0.0.1:8000",
             "MESA_API_KEY": "stdio-check-key",
-            "MESA_TRANSPORT": "stdio",
+            "MESA_MCP_PROFILE": "read",
         },
     )
     async with stdio_client(params) as (read, write):
@@ -122,12 +117,9 @@ async def test_mesa_mcp_stdio_starts_and_lists_tools(tmp_path: Path) -> None:
             assert tool_names == {
                 "mesa_health",
                 "mesa_get_context",
-                "mesa_remember",
                 "mesa_recall",
                 "mesa_ask",
                 "mesa_summarize",
-                "mesa_improve",
-                "mesa_forget",
             }
 
 

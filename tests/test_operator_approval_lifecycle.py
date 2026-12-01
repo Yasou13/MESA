@@ -146,6 +146,7 @@ async def test_public_remember_approval_recall_survives_restart(
 
     settings = MCPSettings(
         base_url="http://mesa-api",
+        profile="write",
         api_key="operator-lifecycle-key",
         gateway_control_db=gateway_db,
         gateway_encryption_key=encryption_key,

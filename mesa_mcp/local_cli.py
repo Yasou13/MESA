@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -19,16 +20,20 @@ import httpx
 from mesa_memory.security.api_keys import APIKeyStore
 from mesa_memory.security.rbac import AccessControl
 
+from .configuration import (
+    MCP_PROFILES,
+    MCPProfile,
+    local_mesa_home,
+    profile_credentials_path,
+)
+
 
 def resolve_local_paths(
     home: Path | None = None,
     storage_root: Path | None = None,
     port: int | None = None,
 ) -> tuple[Path, Path, int]:
-    resolved_home = (
-        home
-        or (Path(os.environ["MESA_HOME"]).expanduser() if "MESA_HOME" in os.environ else Path.home() / ".mesa")
-    )
+    resolved_home = home or local_mesa_home()
     resolved_storage = (
         storage_root
         or (Path(os.environ["MESA_STORAGE_ROOT"]).expanduser() if "MESA_STORAGE_ROOT" in os.environ else resolved_home / "data")
@@ -89,9 +94,13 @@ async def _issue_or_reuse_credentials(
                 verified = await key_store.verify(api_key)
                 if verified is not None:
                     base_url = f"http://127.0.0.1:{port}"
-                    if creds.get("base_url") != base_url:
+                    if (
+                        creds.get("base_url") != base_url
+                        or creds.get("storage_root") != str(storage_root.resolve())
+                    ):
                         # Started on another port: keep the key, point clients here.
                         creds["base_url"] = base_url
+                        creds["storage_root"] = str(storage_root.resolve())
                         fd = os.open(creds_path, os.O_WRONLY | os.O_TRUNC, 0o600)
                         with open(fd, "w", encoding="utf-8") as f:
                             json.dump(creds, f, indent=2)
@@ -130,6 +139,7 @@ async def _issue_or_reuse_credentials(
         "workspace_id": "default",
         "dataset_id": "default",
         "agent_id": "local-agent",
+        "storage_root": str(storage_root.resolve()),
     }
 
     # Write credentials.json securely with mode 0600 on POSIX
@@ -400,16 +410,75 @@ MCP_CONFIG_CLIENTS = (
 )
 
 
-def _resolve_mcp_server_entry() -> tuple[str, dict[str, str]]:
-    home, _, _ = resolve_local_paths()
-    creds_path = home / "credentials.json"
-    creds: dict[str, Any] = {}
-    if creds_path.is_file():
-        try:
-            with creds_path.open("r", encoding="utf-8") as f:
-                creds = json.load(f)
-        except Exception:
-            pass
+async def _provision_mcp_profile(
+    home: Path, storage_root: Path, profile: MCPProfile, connection: dict[str, str]
+) -> None:
+    path = profile_credentials_path(home, profile)
+    policy_path = storage_root / "rbac_policy.db"
+    if not policy_path.is_file():
+        raise FileNotFoundError(f"Local MESA policy database is missing: {policy_path}")
+    key_store = APIKeyStore(str(policy_path))
+    await key_store.initialize()
+    principal_id = f"local-mcp-{profile}"
+    api_key = None
+    try:
+        profile_creds = json.loads(path.read_text(encoding="utf-8"))
+        previous_key = profile_creds["api_key"]
+        verified = await key_store.verify(previous_key if isinstance(previous_key, str) else None)
+        if verified is not None and verified.principal_id == principal_id:
+            if all(profile_creds.get(key) == value for key, value in connection.items()):
+                return
+            api_key = previous_key
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+    if api_key is None:
+        access = AccessControl(str(policy_path))
+        await access.initialize()
+        role = {"read": "READER", "write": "WRITER", "admin": "OWNER"}[profile]
+        await access.grant_scope_role(
+            principal_id,
+            tenant_id=connection["tenant_id"],
+            workspace_id=connection["workspace_id"],
+            role=role,
+        )
+        await access.grant_principal_permission(
+            principal_id, connection["agent_id"], "SESSION_CREATE"
+        )
+        if profile == "admin":
+            for permission in ("PURGE", "ROLLBACK"):
+                await access.grant_dataset_permission(
+                    principal_id,
+                    tenant_id=connection["tenant_id"],
+                    dataset_id=connection["dataset_id"],
+                    permission=permission,
+                )
+        api_key = await key_store.issue_key(principal_id=principal_id)
+
+    fd, name = tempfile.mkstemp(dir=home)
+    temp_path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+            json.dump({**connection, "api_key": api_key}, temporary, indent=2)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _resolve_mcp_server_entry(profile: MCPProfile) -> tuple[str, dict[str, str]]:
+    home, storage_root, _ = resolve_local_paths()
+    home = home.resolve()
+    try:
+        creds = json.loads((home / "credentials.json").read_text(encoding="utf-8"))
+        connection = {
+            key: str(creds[key])
+            for key in ("base_url", "tenant_id", "workspace_id", "dataset_id", "agent_id")
+        }
+        if "MESA_STORAGE_ROOT" not in os.environ and creds.get("storage_root"):
+            storage_root = Path(creds["storage_root"])
+        asyncio.run(_provision_mcp_profile(home, storage_root, profile, connection))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise SystemExit("Could not provision MCP profile. Run 'mesa start' first.") from exc
 
     cmd = shutil.which("mesa-mcp")
     if not cmd:
@@ -432,12 +501,13 @@ def _resolve_mcp_server_entry() -> tuple[str, dict[str, str]]:
         cmd = str(Path(cmd).resolve())
 
     env = {
-        "MESA_BASE_URL": str(creds.get("base_url", "http://127.0.0.1:8000")),
-        "MESA_API_KEY": str(creds.get("api_key", "")),
-        "MESA_TENANT_ID": str(creds.get("tenant_id", "local")),
-        "MESA_WORKSPACE_ID": str(creds.get("workspace_id", "default")),
-        "MESA_DATASET_ID": str(creds.get("dataset_id", "default")),
-        "MESA_ACTOR_ID": str(creds.get("agent_id", "local-agent")),
+        "MESA_HOME": str(home),
+        "MESA_MCP_PROFILE": profile,
+        "MESA_BASE_URL": connection["base_url"],
+        "MESA_TENANT_ID": connection["tenant_id"],
+        "MESA_WORKSPACE_ID": connection["workspace_id"],
+        "MESA_DATASET_ID": connection["dataset_id"],
+        "MESA_ACTOR_ID": connection["agent_id"],
     }
     return cmd, env
 
@@ -467,10 +537,7 @@ def render_mcp_config(client: str, cmd: str, env: dict[str, str]) -> str:
 
 
 def mcp_config_command(args: argparse.Namespace) -> None:
-    cmd, env = _resolve_mcp_server_entry()
-    sys.stderr.write(
-        "Warning: the configuration below contains your MESA API key in plaintext.\n"
-    )
+    cmd, env = _resolve_mcp_server_entry(args.profile)
     client = getattr(args, "client", None)
     if client is not None:
         print(render_mcp_config(client, cmd, env))
@@ -582,9 +649,10 @@ def register_local_commands(subparsers: argparse._SubParsersAction) -> None:
     )
     status_parser.add_argument("--json", action="store_true", help="output JSON")
 
-    subparsers.add_parser(
+    legacy_mcp_cfg = subparsers.add_parser(
         "mcp-config", help="print MCP client configuration JSON"
     )
+    legacy_mcp_cfg.add_argument("--profile", choices=MCP_PROFILES, default="read")
 
     mcp_parser = subparsers.add_parser(
         "mcp", help="MCP client configuration helpers"
@@ -597,6 +665,9 @@ def register_local_commands(subparsers: argparse._SubParsersAction) -> None:
         "client",
         choices=MCP_CONFIG_CLIENTS,
         help="target MCP client",
+    )
+    mcp_cfg.add_argument(
+        "--profile", choices=MCP_PROFILES, default="read", help="MCP tool permissions"
     )
 
 

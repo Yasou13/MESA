@@ -303,10 +303,6 @@ class MesaHttpV4Service:
         actor_id = (
             kwargs.get("agent_id") or kwargs.get("actor_id") or self._settings.actor_id
         )
-        use_session = kwargs.get("use_session")
-        if use_session is None:
-            use_session = dataset_ids_arg is None
-
         client = self._http_client
         search_arguments: dict[str, Any] = {
             "query": kwargs["query"],
@@ -326,51 +322,13 @@ class MesaHttpV4Service:
                 if kwargs.get(key) is not None
             }
         )
-        if not use_session:
-            try:
-                resp = await client.search(
-                    tenant_id=tenant_id,
-                    workspace_id=workspace_id,
-                    agent_id=actor_id,
-                    **search_arguments,
-                )
-            except Exception as exc:
-                raise _map_exception(exc) from exc
-            return RecallResults(
-                [_typed_result(item) for item in resp.get("results", [])],
-                degraded_sources=resp.get("degraded_sources", []),
-            )
-
-        session_id = await self._get_session_id(
-            client,
-            dataset_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            actor_id=actor_id,
-        )
         try:
-            resp = await client.search(session_id=session_id, **search_arguments)
-        except MesaAPIError as exc:
-            if not self._is_inactive_session_conflict(exc):
-                raise _map_exception(exc) from exc
-            self._invalidate_session(
+            resp = await client.search(
                 tenant_id=tenant_id,
                 workspace_id=workspace_id,
-                actor_id=actor_id,
-                dataset_id=dataset_id,
-                session_id=session_id,
+                agent_id=actor_id,
+                **search_arguments,
             )
-            session_id = await self._get_session_id(
-                client,
-                dataset_id,
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                actor_id=actor_id,
-            )
-            try:
-                resp = await client.search(session_id=session_id, **search_arguments)
-            except Exception as retry_exc:
-                raise _map_exception(retry_exc) from retry_exc
         except Exception as exc:
             raise _map_exception(exc) from exc
         return RecallResults(
@@ -394,10 +352,6 @@ class MesaHttpV4Service:
         actor_id = (
             kwargs.get("agent_id") or kwargs.get("actor_id") or self._settings.actor_id
         )
-        use_session = kwargs.get("use_session")
-        if use_session is None:
-            use_session = False
-
         client = self._http_client
         ask_arguments: dict[str, Any] = {
             "question": kwargs["question"],
@@ -419,26 +373,13 @@ class MesaHttpV4Service:
                 if kwargs.get(key) is not None
             }
         )
-        if not use_session:
-            try:
-                return await client.ask(
-                    tenant_id=tenant_id,
-                    workspace_id=workspace_id,
-                    agent_id=actor_id,
-                    **ask_arguments,
-                )
-            except Exception as exc:
-                raise _map_exception(exc) from exc
-
-        session_id = await self._get_session_id(
-            client,
-            dataset_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            actor_id=actor_id,
-        )
         try:
-            return await client.ask(session_id=session_id, **ask_arguments)
+            return await client.ask(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                agent_id=actor_id,
+                **ask_arguments,
+            )
         except Exception as exc:
             raise _map_exception(exc) from exc
 
@@ -465,13 +406,6 @@ class MesaHttpV4Service:
         workspace_id = kwargs.get("workspace_id") or self._settings.default_workspace_id
         actor_id = kwargs.get("actor_id") or self._settings.actor_id
         client = self._http_client
-        session_id = await self._get_session_id(
-            client,
-            dataset_id,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            actor_id=actor_id,
-        )
         context_arguments = {
             "query": kwargs.get("query", ""),
             "token_budget": kwargs.get(
@@ -493,30 +427,13 @@ class MesaHttpV4Service:
             }
         )
         try:
-            return await client.get_context(session_id=session_id, **context_arguments)
-        except MesaAPIError as exc:
-            if not self._is_inactive_session_conflict(exc):
-                raise _map_exception(exc) from exc
-            self._invalidate_session(
+            return await client.get_context(
                 tenant_id=tenant_id,
                 workspace_id=workspace_id,
-                actor_id=actor_id,
-                dataset_id=dataset_id,
-                session_id=session_id,
+                agent_id=actor_id,
+                dataset_ids=[dataset_id],
+                **context_arguments,
             )
-            session_id = await self._get_session_id(
-                client,
-                dataset_id,
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                actor_id=actor_id,
-            )
-            try:
-                return await client.get_context(
-                    session_id=session_id, **context_arguments
-                )
-            except Exception as retry_exc:
-                raise _map_exception(retry_exc) from retry_exc
         except Exception as exc:
             raise _map_exception(exc) from exc
 
@@ -621,6 +538,31 @@ class MesaHttpV4Service:
                 workspace_id=workspace_id,
                 dataset_id=dataset_id,
                 document_id=document_id,
+            )
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_rollback(self, mutation_id: str) -> dict[str, Any]:
+        try:
+            return await self._http_client.rollback(mutation_id)
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_replay(self, mutation_id: str) -> dict[str, Any]:
+        try:
+            return await self._http_client.replay(mutation_id)
+        except Exception as exc:
+            raise _map_exception(exc) from exc
+
+    async def v4_create_dataset(
+        self, dataset_id: str, dataset_name: str | None
+    ) -> dict[str, Any]:
+        try:
+            return await self._http_client.create_dataset(
+                tenant_id=self._settings.default_tenant_id,
+                workspace_id=self._settings.default_workspace_id,
+                dataset_id=dataset_id,
+                dataset_name=dataset_name,
             )
         except Exception as exc:
             raise _map_exception(exc) from exc

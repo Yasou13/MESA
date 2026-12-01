@@ -46,6 +46,7 @@ async def test_jurisdiction_reaches_sqlite_and_formatted_context(
         check_principal_session_access=AsyncMock(return_value=True),
         check_access=AsyncMock(return_value=True),
         check_scope_role=AsyncMock(return_value=True),
+        check_principal_permission=AsyncMock(return_value=True),
     )
 
     async def attach_principal(request: Request):
@@ -121,11 +122,14 @@ async def test_jurisdiction_reaches_sqlite_and_formatted_context(
                     jurisdiction="TR",
                 )
             else:
-                settings = MCPSettings(api_key="test", use_v4=True)
+                settings = MCPSettings(
+                    api_key="test", default_tenant_id="tenant",
+                    default_workspace_id="workspace", default_dataset_id="dataset",
+                    actor_id="agent",
+                )
                 service = MesaHttpV4Service(settings)
                 await service._http_client.aclose()
                 service._http_client = sdk
-                service._get_session_id = AsyncMock(return_value="session")
                 adapter = MesaMCPAdapter(AsyncMock(), settings, service)
                 result = await adapter.get_context(
                     {

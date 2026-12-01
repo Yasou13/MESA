@@ -1,4 +1,4 @@
-"""The five-tool, stdio-only MESA MCP server."""
+"""The MESA stdio MCP server."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import logging
 import sys
 from typing import Any, Awaitable, Callable
 
-import httpx
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -16,7 +15,8 @@ from mcp.server.stdio import stdio_server
 from mesa_client import RECOMMENDED_SYSTEM_PROMPT
 
 from .adapter import MesaMCPAdapter
-from .configuration import MCPSettings
+from .configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
+from .confirmation import confirm_destructive_call
 from .errors import MCPError
 from .http_service import MesaHttpMemoryService
 from .security import MEMORY_TYPES
@@ -41,67 +41,17 @@ def create_mcp_server(
     app._mesa_v4_service = v4_service  # type: ignore[attr-defined]
     adapter = MesaMCPAdapter(service, settings, v4_service)
 
+    tools = [tool for tool in _tools() if tool_in_profile(tool.name, settings.profile)]
+    available = {tool.name for tool in tools}
+
     @app.list_tools()  # type: ignore[untyped-decorator]
     async def list_tools() -> list[types.Tool]:
-        return _tools()
+        return tools
 
     @app.call_tool()  # type: ignore[untyped-decorator]
     async def call_tool(
         name: str, arguments: dict[str, Any] | None
     ) -> types.CallToolResult:
-        # If in bridge mode, forward to HTTP Gateway
-        if settings.transport == "bridge" and settings.gateway_url:
-            try:
-                # We do a direct HTTP call to the Gateway
-                # Note: this requires httpx
-                async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
-                    headers = (
-                        {"Authorization": f"Bearer {settings.api_key}"}
-                        if settings.api_key
-                        else {}
-                    )
-                    payload = {"name": name, "arguments": arguments or {}}
-                    resp = await client.post(
-                        f"{settings.gateway_url.rstrip('/')}/mcp/v1/tools/call",
-                        json=payload,
-                        headers=headers,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    # The gateway returns {"content": [...], "isError": ...}
-                    if data.get("isError"):
-                        return types.CallToolResult(
-                            isError=True,
-                            content=[
-                                types.TextContent(
-                                    type="text",
-                                    text=data.get("content", [{}])[0].get(
-                                        "text", "Error in gateway"
-                                    ),
-                                )
-                            ],
-                        )
-                    return types.CallToolResult(
-                        isError=False,
-                        content=[
-                            types.TextContent(
-                                type="text",
-                                text=data.get("content", [{}])[0].get("text", "{}"),
-                            )
-                        ],
-                    )
-            except Exception:
-                return types.CallToolResult(
-                    isError=True,
-                    content=[
-                        types.TextContent(
-                            type="text",
-                            text=json.dumps({"error": "bridge_failure"}),
-                        )
-                    ],
-                )
-
-        # Direct stdio relies on client approval and the Core API key's grants.
         handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
             "mesa_get_context": adapter.get_context,
             "mesa_remember": adapter.mesa_remember,
@@ -110,8 +60,15 @@ def create_mcp_server(
             "mesa_summarize": adapter.mesa_summarize,
             "mesa_improve": adapter.mesa_improve,
             "mesa_forget": adapter.mesa_forget,
+            "mesa_rollback": adapter.mesa_rollback,
+            "mesa_replay": adapter.mesa_replay,
+            "mesa_create_dataset": adapter.mesa_create_dataset,
         }
         try:
+            if name not in available:
+                raise MCPError("NOT_FOUND", "Tool is unavailable in this MCP profile.")
+            if settings.confirm_destructive and name in CONFIRM_TOOLS:
+                await confirm_destructive_call(app, name, arguments or {})
             if name == "mesa_health":
                 result = await adapter.health()
             elif name in handlers:
@@ -166,6 +123,14 @@ def create_application() -> tuple[Server, MCPSettings]:
 
 
 def _tools() -> list[types.Tool]:
+    destructive = types.ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+    mutation_schema = {
+        "type": "object",
+        "properties": {
+            "mutation_id": {"type": "string", "minLength": 1, "maxLength": 256}
+        },
+        "required": ["mutation_id"],
+    }
     return [
         types.Tool(
             name="mesa_health",
@@ -258,7 +223,6 @@ def _tools() -> list[types.Tool]:
                             "maxLength": 256,
                         },
                     },
-                    "use_session": {"type": "boolean"},
                     "query": {"type": "string", "maxLength": 2000},
                     "limit": {"type": "integer"},
                     "jurisdiction": {"type": "string", "maxLength": 256},
@@ -303,7 +267,6 @@ def _tools() -> list[types.Tool]:
                             "maxLength": 256,
                         },
                     },
-                    "use_session": {"type": "boolean"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                     "jurisdiction": {"type": "string", "maxLength": 256},
                     "valid_at": {"type": "string"},
@@ -376,7 +339,8 @@ def _tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="mesa_forget",
-            description="Purge a V4 document memory",
+            description="Permanently purge a document and all its revisions.",
+            annotations=destructive,
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -395,6 +359,32 @@ def _tools() -> list[types.Tool]:
                 "required": ["document_id"],
             },
         ),
+        types.Tool(
+            name="mesa_rollback",
+            description="Roll back a committed mutation when it is still the head.",
+            inputSchema=mutation_schema,
+            annotations=destructive,
+        ),
+        types.Tool(
+            name="mesa_replay",
+            description="Retry a failed mutation.",
+            inputSchema=mutation_schema,
+        ),
+        types.Tool(
+            name="mesa_create_dataset",
+            description="Create a dataset in the configured workspace.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "dataset_id": {
+                        "type": "string", "minLength": 1, "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9._-]+$",
+                    },
+                    "dataset_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                },
+                "required": ["dataset_id"],
+            },
+        ),
     ]
 
 
@@ -406,8 +396,6 @@ async def _run() -> None:
                 read_stream, write_stream, app.create_initialization_options()
             )
     finally:
-        # Direct mode owns the local HTTP adapters.  A bridge/gateway owns its
-        # own clients and follows the same explicit shutdown contract.
         for service in (
             getattr(app, "_mesa_service", None),
             getattr(app, "_mesa_v4_service", None),

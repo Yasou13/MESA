@@ -44,7 +44,7 @@ def _transport(monkeypatch, *, idle_timeout=30.0):
 def _client(transport):
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=transport),
-        base_url="http://test",
+        base_url="http://localhost",
         headers={
             "Authorization": "Bearer first",
             "Accept": "application/json, text/event-stream",
@@ -109,7 +109,7 @@ async def test_idle_session_expires_and_client_can_initialize_again(monkeypatch)
 async def test_v1_client_keeps_three_stream_values_and_mesa_tool_registration(monkeypatch):
     transport = _transport(monkeypatch)
     async with transport.run(), _client(transport) as client:
-        async with streamable_http_client("http://test/", http_client=client) as streams:
+        async with streamable_http_client("http://localhost/", http_client=client) as streams:
             read, write, get_session_id = streams
             async with ClientSession(read, write) as session:
                 await session.initialize()

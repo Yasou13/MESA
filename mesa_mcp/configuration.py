@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+MCPProfile = Literal["read", "write", "admin"]
+MCP_PROFILES = ("read", "write", "admin")
+WRITE_TOOLS = frozenset({"mesa_remember", "mesa_improve"})
+ADMIN_TOOLS = frozenset(
+    {"mesa_forget", "mesa_rollback", "mesa_replay", "mesa_create_dataset"}
+)
+CONFIRM_TOOLS = frozenset({"mesa_forget", "mesa_rollback"})
+
+
+def tool_in_profile(name: str, profile: MCPProfile) -> bool:
+    if name in ADMIN_TOOLS:
+        return profile == "admin"
+    return name not in WRITE_TOOLS or profile != "read"
+
+
+def local_mesa_home() -> Path:
+    return Path(os.environ.get("MESA_HOME", Path.home() / ".mesa")).expanduser()
+
+
+def profile_credentials_path(home: Path, profile: MCPProfile) -> Path:
+    return home / f"mcp-{profile}.json"
 
 
 class MCPSettings(BaseSettings):
@@ -20,10 +45,13 @@ class MCPSettings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 
     base_url: str = Field(default="http://localhost:8000", alias="MESA_BASE_URL")
-    api_key: str | None = Field(default=None, alias="MESA_API_KEY")
+    api_key: str | None = Field(default=None, alias="MESA_API_KEY", repr=False)
+    profile: MCPProfile = Field(default="read", alias="MESA_MCP_PROFILE")
+    confirm_destructive: bool = Field(
+        default=True, alias="MESA_MCP_CONFIRM_DESTRUCTIVE"
+    )
     actor_id: str = Field(default="system", alias="MESA_ACTOR_ID")
     log_level: str = Field(default="INFO", alias="MESA_LOG_LEVEL")
-    search_min_score: float = Field(default=0.0, alias="MESA_MIN_SCORE")
 
     # V4 Configuration
     default_tenant_id: str = Field(default="default", alias="MESA_TENANT_ID")
@@ -31,27 +59,28 @@ class MCPSettings(BaseSettings):
     default_dataset_id: str = Field(default="default", alias="MESA_DATASET_ID")
 
     # Transport / Gateway Settings
-    transport: str = Field(default="stdio", alias="MESA_TRANSPORT")
-    gateway_url: str | None = Field(default=None, alias="MESA_GATEWAY_URL")
-    heartbeat_interval_seconds: int = Field(default=30, alias="MESA_HEARTBEAT_INTERVAL")
     gateway_control_db: Path = Field(
         default=Path("./storage/mesa.db"), alias="MESA_GATEWAY_CONTROL_DB"
     )
     gateway_encryption_key: str | None = Field(
-        default=None, alias="MESA_GATEWAY_ENCRYPTION_KEY"
+        default=None, alias="MESA_GATEWAY_ENCRYPTION_KEY", repr=False
     )
-
-    namespace: str = Field(default="local", alias="MESA_NAMESPACE")
-    default_project_id: str = Field(default="mesa", alias="MESA_PROJECT_ID")
+    gateway_allowed_hosts: list[str] = Field(
+        default_factory=lambda: [
+            host for base in ("localhost", "127.0.0.1", "[::1]")
+            for host in (base, f"{base}:*")
+        ],
+        alias="MESA_GATEWAY_ALLOWED_HOSTS",
+    )
+    gateway_allowed_origins: list[str] = Field(
+        default_factory=list, alias="MESA_GATEWAY_ALLOWED_ORIGINS"
+    )
 
     workspace_root: Path = Field(
         default_factory=Path.cwd, alias="MESA_WORKSPACE_ROOT"
     )
     search_default_limit: int = Field(
         default=8, ge=1, le=20, alias="MESA_SEARCH_DEFAULT_LIMIT"
-    )
-    search_max_limit: int = Field(
-        default=20, ge=1, le=20, alias="MESA_SEARCH_MAX_LIMIT"
     )
     context_default_token_budget: int = Field(
         default=2500, ge=1, le=8000, alias="MESA_CONTEXT_DEFAULT_TOKEN_BUDGET"
@@ -60,7 +89,7 @@ class MCPSettings(BaseSettings):
         default=8000, ge=1, le=8000, alias="MESA_CONTEXT_MAX_TOKEN_BUDGET"
     )
 
-    @field_validator("namespace", "actor_id", "default_project_id")
+    @field_validator("actor_id")
     @classmethod
     def validate_identifier(cls, value: str) -> str:
         value = value.strip()
@@ -86,15 +115,39 @@ class MCPSettings(BaseSettings):
             raise ValueError("must use http:// or https://")
         return value
 
-    def session_id_for(self, project_id: str) -> str:
-        """Return the internal MESA session scope for a project.
-
-        The MCP caller never supplies an actor or namespace to MESA directly.
-        """
-        normalized = project_id.strip()
-        if not _IDENTIFIER.fullmatch(normalized):
-            raise ValueError("project_id must be 1-96 safe identifier characters")
-        session_id = f"mcp-{self.namespace}-{normalized}"
-        if len(session_id) > 128:
-            raise ValueError("project_id produces an invalid MESA session identifier")
-        return session_id
+    @model_validator(mode="after")
+    def load_local_profile_credentials(self) -> "MCPSettings":
+        if self.api_key is not None:
+            return self
+        try:
+            credentials = json.loads(
+                profile_credentials_path(local_mesa_home(), self.profile).read_text(
+                    encoding="utf-8"
+                )
+            )
+            local_url = credentials["base_url"]
+            api_key = credentials["api_key"]
+            url = urlsplit(local_url)
+        except (OSError, ValueError, TypeError, KeyError):
+            return self
+        if (
+            not isinstance(api_key, str)
+            or not api_key
+            or url.scheme != "http"
+            or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or url.username is not None
+            or ("base_url" in self.model_fields_set and self.base_url != local_url)
+        ):
+            return self
+        self.api_key = api_key
+        for field, key in (
+            ("base_url", "base_url"),
+            ("default_tenant_id", "tenant_id"),
+            ("default_workspace_id", "workspace_id"),
+            ("default_dataset_id", "dataset_id"),
+            ("actor_id", "agent_id"),
+        ):
+            value = credentials.get(key)
+            if isinstance(value, str) and field not in self.model_fields_set:
+                setattr(self, field, value)
+        return self

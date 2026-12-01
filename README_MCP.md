@@ -13,7 +13,8 @@ mesa start
 ```
 
 2. Run the command for your client and paste its stdout into your MCP
-   configuration. Keep the snippet private because it contains the MESA API key.
+   configuration. It provisions a profile key under `MESA_HOME` and prints a
+   snippet without the key.
 
 ```bash
 mesa mcp config claude-code
@@ -38,7 +39,8 @@ Example JSON output (`claude-desktop`, `cursor`, `gemini`, `antigravity`;
       "args": [],
       "env": {
         "MESA_BASE_URL": "http://127.0.0.1:8000",
-        "MESA_API_KEY": "...",
+        "MESA_HOME": "/absolute/path/to/.mesa",
+        "MESA_MCP_PROFILE": "read",
         "MESA_TENANT_ID": "local",
         "MESA_WORKSPACE_ID": "default",
         "MESA_DATASET_ID": "default",
@@ -58,7 +60,8 @@ args = []
 
 [mcp_servers.mesa.env]
 MESA_BASE_URL = "http://127.0.0.1:8000"
-MESA_API_KEY = "..."
+MESA_HOME = "/absolute/path/to/.mesa"
+MESA_MCP_PROFILE = "read"
 MESA_TENANT_ID = "local"
 MESA_WORKSPACE_ID = "default"
 MESA_DATASET_ID = "default"
@@ -70,17 +73,17 @@ For answering or summaries, run `mesa setup` and restart `mesa start`.
 
 ## Tools
 
-`mesa-mcp` exposes eight stdio tools using the MCP client's own tool approval and
-the MESA API key's server-side grants (it creates no local control-plane
-database and works from any working directory):
+`mesa-mcp` defaults to the `read` profile. Use `--profile write` to add
+remember and improve, or `--profile admin` to also enable purge, rollback,
+replay and dataset creation. Purge and rollback require a client with MCP form
+elicitation by default. The operator can set
+`MESA_MCP_CONFIRM_DESTRUCTIVE=false` to rely on the client's tool approval.
+Core grants still apply in every profile.
 
 - `mesa_health`: checks MESA API health and V4 capability without returning
   credentials.
 - `mesa_recall`: searches authorized passages and wraps every returned passage as
-  untrusted data. Supports sessionless search when `dataset_ids` is passed or
-  `use_session: false` is set (allowing keys with dataset `READER` and
-  `SESSION_CREATE` for the actor agent to search without starting a write
-  session), and accepts optional `document_ids` (1..64
+  untrusted data. Uses sessionless search and accepts optional `document_ids` (1..64
   caller document IDs). Each recalled item includes `document_id`,
   `revision_id`, `revision_number`, `chunk_id`, `span` (`{"start", "end"}`),
   `valid_from`, and `valid_to`. PDF results carry `page`. XLSX results
@@ -120,6 +123,11 @@ Use an MCP client or MCP Inspector to initialize the process and call
 For multi-client environments that require server-side policies, operator
 approvals, and an activity audit log, MESA also ships the optional
 `mesa-mcp-gateway` HTTP/Streamable HTTP gateway.
+
+The gateway's `/mcp` endpoint accepts loopback Host headers by default.
+Set `MESA_GATEWAY_ALLOWED_HOSTS` and, for browser clients,
+`MESA_GATEWAY_ALLOWED_ORIGINS` to JSON arrays of the names and origins used
+by the deployment.
 
 Start the gateway after the MESA V4 API is ready, supplying a Fernet key in
 `MESA_GATEWAY_ENCRYPTION_KEY` and pointing `MESA_GATEWAY_CONTROL_DB` at the

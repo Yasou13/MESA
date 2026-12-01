@@ -13,10 +13,13 @@ from mcp.server import Server
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.authentication import AuthCredentials
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+from ..configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
+from ..confirmation import confirm_destructive_call
 from ..errors import MCPError
 from ..security import MEMORY_TYPES
 from .auth import GatewayAuth, GatewayPrincipal
@@ -30,11 +33,23 @@ _principal: contextvars.ContextVar[GatewayPrincipal] = contextvars.ContextVar(
 class CodexStreamableTransport:
     """Deep transport seam: MCP protocol, auth session binding and error shaping."""
 
-    def __init__(self, operations: GatewayOperationService, auth: GatewayAuth):
+    def __init__(
+        self,
+        operations: GatewayOperationService,
+        auth: GatewayAuth,
+        settings: MCPSettings | None = None,
+    ):
+        settings = settings or MCPSettings()
         self._operations = operations
         self._auth = auth
-        self._server = _create_server(operations)
-        self._sessions = StreamableHTTPSessionManager(app=self._server)
+        self._server = _create_server(operations, settings)
+        self._sessions = StreamableHTTPSessionManager(
+            app=self._server,
+            security_settings=TransportSecuritySettings(
+                allowed_hosts=settings.gateway_allowed_hosts,
+                allowed_origins=settings.gateway_allowed_origins,
+            ),
+        )
 
     @asynccontextmanager
     async def run(self):
@@ -97,16 +112,22 @@ def _authorization_header(scope: Scope) -> str:
     return ""
 
 
-def _create_server(operations: GatewayOperationService) -> Server:
+def _create_server(operations: GatewayOperationService, settings: MCPSettings) -> Server:
     app = Server("mesa-codex-gateway", version="0.3.0")
+    tools = [tool for tool in _tools() if tool_in_profile(tool.name, settings.profile)]
+    available = {tool.name for tool in tools}
 
     @app.list_tools()  # type: ignore[untyped-decorator]
     async def list_tools() -> list[types.Tool]:
-        return _tools()
+        return tools
 
     @app.call_tool()  # type: ignore[untyped-decorator]
     async def call_tool(name: str, arguments: dict[str, Any] | None) -> types.CallToolResult:
         try:
+            if name not in available:
+                raise MCPError("NOT_FOUND", "Tool is unavailable in this MCP profile.")
+            if settings.confirm_destructive and name in CONFIRM_TOOLS:
+                await confirm_destructive_call(app, name, arguments or {})
             principal = _principal.get()
             result = await operations.call_tool_for_principal(
                 principal=principal, tool_name=name, arguments=arguments or {}
