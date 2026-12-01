@@ -590,13 +590,13 @@ async def test_ask_sdk_cli_and_mcp_surfaces(monkeypatch, capsys) -> None:
 
     # MCP `mesa_ask`
     v4_svc = MesaHttpV4Service(MCPSettings(api_key="test"))
-    v4_svc._http_client = MagicMock(ask=AsyncMock(return_value=expected))
+    v4_svc._llm_client = MagicMock(ask=AsyncMock(return_value=expected))
     adapter = MesaMCPAdapter(AsyncMock(), MCPSettings(api_key="test"), v4_svc)
     mcp_res = await adapter.mesa_ask(
         {"question": "notice?", "document_ids": ["doc-1"], "valid_at": "2025-01-01T00:00:00Z"}
     )
     assert mcp_res == expected
-    assert v4_svc._http_client.ask.await_args.kwargs["document_ids"] == ["doc-1"]
+    assert v4_svc._llm_client.ask.await_args.kwargs["document_ids"] == ["doc-1"]
 
     # High-level Mesa facade
     facade = Mesa(base_url="http://mesa.invalid", api_key="k")
@@ -616,8 +616,7 @@ def _timeout_recording_transport(seen: list[float | None]) -> httpx.MockTranspor
 
 @pytest.mark.asyncio
 async def test_ask_sdk_waits_longer_than_one_llm_call() -> None:
-    # The server allows 60 s per LLM call; the SDK default (10 s) and the MCP
-    # client (8 s) must not cut a grounded answer off before the server replies.
+    # The server allows 60 s per LLM call; the SDK default (10 s) must not cut a grounded answer off before the server replies.
     seen: list[float | None] = []
     sync_client = MesaV4Client(base_url="http://mesa.invalid", api_key="k")
     sync_client._client = httpx.Client(

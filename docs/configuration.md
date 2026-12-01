@@ -305,7 +305,7 @@ See `mesa_memory/config.py` and `MesaConfig` for field declarations.
 ### MCP and operator variables
 
 `mesa_mcp/configuration.py` owns separate `MCPSettings`; see [MCP](../README_MCP.md).
-The direct stdio client uses the MESA API key and configured tenant, workspace and dataset. `mesa mcp config <client>` emits those settings for a local server. The optional gateway has its own binding and policy controls. The Core HTTP context default is 2048 tokens.
+The stdio server selects tools using `MESA_MCP_PROFILE` (`read`, `write`, or `admin`). `mesa mcp config <client> --profile <profile>` provisions a scoped local key under `MESA_HOME` and prints connection settings without that key. The optional gateway applies its own bindings and operator policies. The Core HTTP context default is 2048 tokens. [MCP profiles and timeout settings](../README_MCP.md)
 `MESA_GATEWAY_ENCRYPTION_KEY` and `MESA_GATEWAY_CONTROL_DB` are operator inputs.
 
 Rebuild uses reviewed trusted/storage/work roots and full-root offline scope;

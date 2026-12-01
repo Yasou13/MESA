@@ -50,6 +50,12 @@ class MCPSettings(BaseSettings):
     confirm_destructive: bool = Field(
         default=True, alias="MESA_MCP_CONFIRM_DESTRUCTIVE"
     )
+    read_timeout_seconds: float = Field(
+        default=10.0, gt=0, le=120, alias="MESA_MCP_READ_TIMEOUT_SECONDS"
+    )
+    llm_timeout_seconds: float = Field(
+        default=120.0, gt=0, le=600, alias="MESA_MCP_LLM_TIMEOUT_SECONDS"
+    )
     actor_id: str = Field(default="system", alias="MESA_ACTOR_ID")
     log_level: str = Field(default="INFO", alias="MESA_LOG_LEVEL")
 

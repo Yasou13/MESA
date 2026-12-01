@@ -23,6 +23,7 @@ MAX_PASSAGES = 10
 _PUBLIC_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _EVIDENCE_FIELDS = frozenset(
     {
+        "answer",
         "canonical_name",
         "chunk_text",
         "content",
@@ -34,12 +35,13 @@ _EVIDENCE_FIELDS = frozenset(
         "message",
         "object_name",
         "original_filename",
-    "rejection_reason",
+        "rejection_reason",
         "predicate",
         "sheet",
         "source_ref",
         "subject",
         "subject_name",
+        "summary",
         "text",
         "title",
         "value",
@@ -58,6 +60,12 @@ class MesaMCPAdapter:
         self._settings = settings
         self._v4_service = v4_service
 
+    async def llm_available(self) -> bool:
+        if self._v4_service is None:
+            return False
+        check = getattr(self._v4_service, "v4_llm_available", None)
+        return check is not None and await check() is True
+
     async def health(self) -> dict[str, Any]:
         health = await self._service.health()
         response = {
@@ -65,6 +73,7 @@ class MesaMCPAdapter:
             "server_version": __version__,
             "mesa": health,
             "transport": "stdio",
+            "llm_available": await self.llm_available(),
         }
         if self._v4_service is not None:
             response["v4_capability"] = await self._v4_service.v4_capability()
@@ -574,7 +583,7 @@ def wrap_evidence_fields(value: Any) -> Any:
     if isinstance(value, dict):
         return {
             key: _wrap_text(key, item)
-            if key in _EVIDENCE_FIELDS and isinstance(item, str)
+            if key in _EVIDENCE_FIELDS and isinstance(item, str) and item
             else wrap_evidence_fields(item)
             for key, item in value.items()
         }

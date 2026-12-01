@@ -7,7 +7,12 @@ import hashlib
 import uuid
 from typing import Any
 
-from mesa_client.client import AsyncMesaV4Client, MesaAPIError, MesaNetworkError
+from mesa_client.client import (
+    AsyncMesaV4Client,
+    MesaAPIError,
+    MesaNetworkError,
+    MesaValidationError,
+)
 
 from .bounded_cache import BoundedAsyncKeyedLocks, BoundedLRUCache
 from .configuration import MCPSettings
@@ -41,12 +46,25 @@ class MesaHttpV4Service:
         self._http_client = AsyncMesaV4Client(
             base_url=settings.base_url,
             api_key=settings.api_key,
-            timeout=8.0,
+            timeout=settings.read_timeout_seconds,
             max_retries=0,
         )
+        self._llm_client = AsyncMesaV4Client(
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+            timeout=settings.llm_timeout_seconds,
+            max_retries=0,
+        )
+        self._llm_availability: BoundedLRUCache[str, bool] = BoundedLRUCache(
+            max_size=1, default_ttl_seconds=15.0
+        )
+        self._llm_probe_lock = asyncio.Lock()
 
     async def close(self) -> None:
-        await self._http_client.aclose()
+        try:
+            await self._http_client.aclose()
+        finally:
+            await self._llm_client.aclose()
 
     async def health(self) -> dict[str, Any]:
         try:
@@ -60,6 +78,44 @@ class MesaHttpV4Service:
             return await self._http_client.capability()
         except Exception as exc:
             raise _map_exception(exc) from exc
+
+    async def v4_llm_available(self) -> bool:
+        async with self._llm_probe_lock:
+            cached = self._llm_availability.get("chat")
+            if cached is not None:
+                return cached
+            enabled = await self._probe_llm_availability()
+            self._llm_availability.put("chat", enabled)
+            return enabled
+
+    async def _probe_llm_availability(self) -> bool:
+        # Core 0.11 has no chat flag on /v4/capability. Summary validates
+        # the adapter before opening the revision. A scoped lookup of
+        # fresh, absent IDs reaches 404 without making a provider call.
+        try:
+            catalog = await self.v4_list_datasets()
+            datasets = [item["dataset_id"] for item in catalog["datasets"]]
+        except (MCPError, KeyError, TypeError):
+            return False
+        if not datasets:
+            return False
+        preferred = self._settings.default_dataset_id
+        dataset = preferred if preferred in datasets else datasets[0]
+        try:
+            async with asyncio.timeout(self._settings.read_timeout_seconds):
+                await self._http_client.summarize_document(
+                    **self._read_scope(dataset),
+                    document_id=f"mesa-mcp-probe-{uuid.uuid4().hex}",
+                    revision_id=f"mesa-mcp-probe-{uuid.uuid4().hex}",
+                )
+        except MesaAPIError as exc:
+            return (
+                exc.status_code == 404
+                and exc.detail == "unknown document external identifier in tenant scope"
+            )
+        except (MesaNetworkError, MesaValidationError, TimeoutError):
+            return False
+        return False
 
     async def _get_session_id(
         self,
@@ -227,7 +283,7 @@ class MesaHttpV4Service:
             actor_id=actor_id,
         )
 
-        title = kwargs.get("title", f"Memory {document_id}")
+        title = kwargs.get("title") or f"Memory {document_id}"
         try:
             await client.create_document(
                 tenant_id=tenant_id,
@@ -403,7 +459,11 @@ class MesaHttpV4Service:
     ) -> None:
         by_document: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for hit in hits:
-            if not hit.get("title") and hit.get("dataset_id") and hit.get("document_id"):
+            if (
+                not hit.get("title")
+                and hit.get("dataset_id")
+                and hit.get("document_id")
+            ):
                 key = (hit["dataset_id"], hit["document_id"])
                 by_document.setdefault(key, []).append(hit)
         if not by_document:
@@ -417,8 +477,10 @@ class MesaHttpV4Service:
             async with semaphore:
                 try:
                     doc = await self._http_client.get_document(
-                        tenant_id=tenant_id, workspace_id=workspace_id,
-                        dataset_id=dataset_id, document_id=document_id,
+                        tenant_id=tenant_id,
+                        workspace_id=workspace_id,
+                        dataset_id=dataset_id,
+                        document_id=document_id,
                     )
                 except MesaAPIError as exc:
                     if exc.status_code == 404:
@@ -448,7 +510,7 @@ class MesaHttpV4Service:
         actor_id = (
             kwargs.get("agent_id") or kwargs.get("actor_id") or self._settings.actor_id
         )
-        client = self._http_client
+        client = self._llm_client
         ask_arguments: dict[str, Any] = {
             "question": kwargs["question"],
             "dataset_ids": effective_datasets,
@@ -470,12 +532,13 @@ class MesaHttpV4Service:
             }
         )
         try:
-            return await client.ask(
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                agent_id=actor_id,
-                **ask_arguments,
-            )
+            async with asyncio.timeout(self._settings.llm_timeout_seconds):
+                return await client.ask(
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    agent_id=actor_id,
+                    **ask_arguments,
+                )
         except Exception as exc:
             raise _map_exception(exc) from exc
 
@@ -485,13 +548,14 @@ class MesaHttpV4Service:
         tenant_id = kwargs.get("tenant_id") or self._settings.default_tenant_id
         workspace_id = kwargs.get("workspace_id") or self._settings.default_workspace_id
         try:
-            return await self._http_client.summarize_document(
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                dataset_id=dataset_id,
-                document_id=kwargs["document_id"],
-                revision_id=kwargs.get("revision_id"),
-            )
+            async with asyncio.timeout(self._settings.llm_timeout_seconds):
+                return await self._llm_client.summarize_document(
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    dataset_id=dataset_id,
+                    document_id=kwargs["document_id"],
+                    revision_id=kwargs.get("revision_id"),
+                )
         except Exception as exc:
             raise _map_exception(exc) from exc
 
@@ -501,7 +565,11 @@ class MesaHttpV4Service:
         tenant_id = kwargs.get("tenant_id") or self._settings.default_tenant_id
         workspace_id = kwargs.get("workspace_id") or self._settings.default_workspace_id
         actor_id = kwargs.get("actor_id") or self._settings.actor_id
-        client = self._http_client
+        client = (
+            self._llm_client
+            if kwargs.get("retrieval_mode") == "adaptive"
+            else self._http_client
+        )
         context_arguments = {
             "query": kwargs.get("query", ""),
             "token_budget": kwargs.get(
@@ -522,14 +590,20 @@ class MesaHttpV4Service:
                 if kwargs.get(key) is not None
             }
         )
+        timeout = (
+            self._settings.llm_timeout_seconds
+            if client is self._llm_client
+            else self._settings.read_timeout_seconds
+        )
         try:
-            return await client.get_context(
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
-                agent_id=actor_id,
-                dataset_ids=[dataset_id],
-                **context_arguments,
-            )
+            async with asyncio.timeout(timeout):
+                return await client.get_context(
+                    tenant_id=tenant_id,
+                    workspace_id=workspace_id,
+                    agent_id=actor_id,
+                    dataset_ids=[dataset_id],
+                    **context_arguments,
+                )
         except Exception as exc:
             raise _map_exception(exc) from exc
 
@@ -770,28 +844,87 @@ def _typed_result(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_PROVIDER_NEXT_STEPS = {
+    "provider_busy": "Wait for the retry interval, then retry or use recall and read the source.",
+    "provider_quota": "Ask the server operator to check provider quota. Use recall to continue now.",
+    "provider_auth": "Ask the server operator to check provider credentials. Use recall to continue now.",
+    "provider_unreachable": "Retry after a delay or use recall while the provider is unavailable.",
+}
+
+
 def _map_exception(exc: Exception) -> MCPError:
     if isinstance(exc, MCPError):
         return exc
-    if isinstance(exc, MesaNetworkError):
+    if isinstance(exc, MesaValidationError):
         return MCPError(
-            "BACKEND_UNAVAILABLE", "MESA service is unavailable", retryable=True
+            "INVALID_ARGUMENT",
+            str(exc),
+            details={"next_step": "Correct the tool arguments and retry."},
+        )
+    if isinstance(exc, (MesaNetworkError, TimeoutError)):
+        return MCPError(
+            "BACKEND_UNAVAILABLE",
+            "MESA did not respond in time or could not be reached.",
+            retryable=True,
+            details={"next_step": "Check server availability and retry after a delay."},
         )
     if isinstance(exc, MesaAPIError):
-        if exc.status_code in {400, 422}:
-            return MCPError("INVALID_ARGUMENT", "MESA rejected the request")
-        if exc.status_code in {401, 403}:
+        details: dict[str, Any] = {}
+        if exc.retry_after is not None:
+            details["retry_after"] = exc.retry_after
+        provider_code = exc.error if exc.error in _PROVIDER_NEXT_STEPS else exc.detail
+        if provider_code in _PROVIDER_NEXT_STEPS:
+            details.update(
+                detail=provider_code, next_step=_PROVIDER_NEXT_STEPS[provider_code]
+            )
             return MCPError(
-                "ACCESS_DENIED", "MESA denied access to the requested scope"
+                provider_code,
+                "The configured language model is unavailable.",
+                retryable=provider_code in {"provider_busy", "provider_unreachable"},
+                details=details,
+            )
+        if exc.status_code in {400, 422}:
+            details.update(
+                detail=exc.detail,
+                next_step="Correct the field identified by MESA and retry.",
+            )
+            return MCPError(
+                "INVALID_ARGUMENT", "MESA rejected the request.", details=details
+            )
+        if exc.status_code in {401, 403}:
+            details["next_step"] = (
+                "Use a credential with access to the requested scope."
+            )
+            return MCPError(
+                "ACCESS_DENIED",
+                "MESA denied access to the requested scope.",
+                details=details,
             )
         if exc.status_code == 404:
-            return MCPError("NOT_FOUND", "memory was not found")
+            details["next_step"] = (
+                "Check the identifier and dataset against the catalog or search results."
+            )
+            return MCPError(
+                "NOT_FOUND", "The requested item was not found.", details=details
+            )
         if exc.status_code == 409:
-            return MCPError(exc.error or "CONFLICT", exc.detail)
-        if exc.status_code in {408, 429, 503, 504}:
+            details.update(
+                detail=exc.detail,
+                next_step="Read the current status before trying the operation again.",
+            )
+            return MCPError(exc.error or "CONFLICT", exc.detail, details=details)
+        if exc.status_code in {408, 429, 502, 503, 504}:
+            if exc.detail in {
+                "queue_over_capacity",
+                "queue_unavailable",
+                "vector_backend_unavailable",
+            }:
+                details["detail"] = exc.detail
+            details["next_step"] = "Wait for retry_after if provided, then retry."
             return MCPError(
                 "BACKEND_UNAVAILABLE",
-                "MESA service is temporarily unavailable",
+                "MESA service is temporarily unavailable.",
                 retryable=True,
+                details=details,
             )
-    return MCPError("INTERNAL_ERROR", "MESA operation failed")
+    return MCPError("INTERNAL_ERROR", "MESA operation failed.")

@@ -43,6 +43,7 @@ from mesa_memory.security.rbac import AccessControl
 )
 async def test_profile_lists_and_enforces_the_same_tools(profile, hidden):
     backend = AsyncMock()
+    backend.v4_llm_available.return_value = True
     server = create_mcp_server(AsyncMock(), MCPSettings(profile=profile), backend)
     async with create_connected_server_and_client_session(server) as client:
         listed = {tool.name for tool in (await client.list_tools()).tools}
@@ -102,7 +103,12 @@ async def test_destructive_calls_require_confirmation(
 ):
     backend = AsyncMock()
     operation = getattr(backend, method)
-    operation.return_value = {"status": "accepted"}
+    response = (
+        {"document_id": "doc", "state": "PURGED"}
+        if tool_name == "mesa_forget"
+        else {"pipeline_run_id": "pipeline", "state": "ROLLED_BACK"}
+    )
+    operation.return_value = response
     server = create_mcp_server(AsyncMock(), MCPSettings(profile="admin"), backend)
     prompts = []
 
@@ -129,7 +135,7 @@ async def test_destructive_calls_require_confirmation(
         operation.assert_not_awaited()
     else:
         assert not result.isError
-        assert payload["status"] == "accepted"
+        assert payload == response
         operation.assert_awaited_once()
 
 

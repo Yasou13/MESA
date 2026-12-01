@@ -102,7 +102,7 @@ async def test_mesa_mcp_stdio_starts_and_lists_tools(tmp_path: Path) -> None:
         cwd=tmp_path,
         env={
             "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-            "MESA_BASE_URL": "http://127.0.0.1:8000",
+            "MESA_BASE_URL": "http://127.0.0.1:1",
             "MESA_API_KEY": "stdio-check-key",
             "MESA_MCP_PROFILE": "read",
         },
@@ -124,8 +124,6 @@ async def test_mesa_mcp_stdio_starts_and_lists_tools(tmp_path: Path) -> None:
                 "mesa_get_mutation_status",
                 "mesa_get_context",
                 "mesa_recall",
-                "mesa_ask",
-                "mesa_summarize",
             }
 
 

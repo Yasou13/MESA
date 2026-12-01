@@ -684,20 +684,20 @@ sunmaz; kaldırılmış dashboard ve showcase uygulamalarını başlatmak gerekm
 
 ### Gateway ve onay yaşam döngüsü
 
-Codex doğrudan HTTP MCP gateway'e; Antigravity binding-scoped stdio bridge ile
-bağlanır. Gateway policy, credential, approval ve durable operation state'ini
-saklar. Varsayılan write onayı işlem ID'siyle pending döner; uzun stdio çağrısını
-açık tutmaz. `mesa operations approve/reject` yalnız geçerli pending operation,
-aktif client/binding ve ADMIN principal için karar kaydeder. Gateway normal
-consumer'ı onaylanmış işi yürütür. Aynı idempotency key aynı operation'ı döndürür.
+Gateway, bağlantıya bağlı kimlik bilgileriyle `/mcp` üzerinden Streamable
+HTTP sunar. `MESA_MCP_PROFILE` araç listesini ve kabul edilen çağrıları
+belirler. HTTP Host ve Origin denetiminden geçen bağlantılarda Core izinleri
+ve gateway politikası uygulanır.
 
-CLI, public operation ID kullanır. Control API'nin
-`POST /control/mcp/approvals/{approval_id}/decide` yolu ise approval ID kullanır;
-bu iki kimlik birbirinin yerine geçmez. Legacy middleware yalnız approval ID
-döndürdüğünde karar control API üzerinden verilir.
+Onay bekleyen yazma işlemi, bir `operation_id` ile döner. Etkin bir client
+ve binding için `mesa operations approve` veya `mesa operations reject`
+komutu, ADMIN rolüne sahip operatörün kararını kaydeder. Gateway onaylanan
+işi yürütür. Aynı idempotency key, aynı işlemi döndürür. MCP araçları onay
+kararı veremez.
 
-Credential install, doctor, rotate, disable/uninstall, protected XDG files ve
-operator CLI örnekleri [MCP rehberindedir](../README_MCP.md).
+Control API'nin `POST /control/mcp/approvals/{approval_id}/decide` yolu
+`approval_id`, operatör CLI'si `operation_id` kullanır.
+[Profiller ve bağlantı örnekleri](../README_MCP.md)
 
 ### Kanıt sınırı
 

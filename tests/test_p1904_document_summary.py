@@ -459,15 +459,14 @@ async def test_summary_sdk_cli_and_mcp_surfaces(monkeypatch, capsys) -> None:
 
     # MCP `mesa_summarize`
     v4_svc = MesaHttpV4Service(MCPSettings(api_key="test"))
-    v4_svc._http_client = MagicMock(summarize_document=AsyncMock(return_value=expected))
+    v4_svc._llm_client = MagicMock(summarize_document=AsyncMock(return_value=expected))
     adapter = MesaMCPAdapter(AsyncMock(), MCPSettings(api_key="test"), v4_svc)
     assert await adapter.mesa_summarize({"document_id": "doc-1", "revision_id": "rev-1"}) == expected
 
 
 @pytest.mark.asyncio
 async def test_summary_sdk_waits_for_multi_part_llm_calls() -> None:
-    # A long document takes up to nine LLM calls; the SDK default (10 s) and
-    # the MCP client (8 s) must not time out before the server replies.
+    # A long document takes up to nine LLM calls; the SDK default (10 s) must not time out before the server replies.
     seen: list[float | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

@@ -23,7 +23,9 @@ class MesaHttpMemoryService:
         self._http_client = AsyncMesaClient(
             base_url=settings.base_url,
             api_key=settings.api_key,
-            timeout=httpx.Timeout(connect=2.0, read=8.0, write=8.0, pool=2.0),
+            timeout=httpx.Timeout(
+                settings.read_timeout_seconds, connect=2.0, pool=2.0
+            ),
             max_retries=0,
         )
 

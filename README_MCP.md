@@ -1,165 +1,94 @@
 # MESA MCP
 
-The `mesa-mcp` stdio server gives MCP clients access to the V4 API. Ingestion,
-recall and context work with models off. `mesa_ask` and `mesa_summarize` use
-the chat model configured on the MESA server.
+MESA lets an MCP client search a dataset, open the cited revision and verify the
+source text. The local `mesa-mcp` server uses stdio. A separate HTTP gateway
+supports deployments that need binding credentials and operator approvals.
 
-## Connect a local server
+## Connect Claude Code or Codex
 
-1. Start a local MESA instance. It creates `~/.mesa/credentials.json`.
+Run `mesa start`, then generate the configuration for the profile you want.
+Paste Claude Code's JSON into the project's `.mcp.json` or use the client's
+MCP configuration workflow. Paste the Codex TOML into the Codex configuration
+used for that session.
 
-```bash
-mesa start
-```
+| Profile | Claude Code | Codex |
+|---|---|---|
+| `read` (default) | `mesa mcp config claude-code --profile read` | `mesa mcp config codex --profile read` |
+| `write` | `mesa mcp config claude-code --profile write` | `mesa mcp config codex --profile write` |
+| `admin` | `mesa mcp config claude-code --profile admin` | `mesa mcp config codex --profile admin` |
 
-2. Run the command for your client and paste its stdout into your MCP
-   configuration. It provisions a profile key under `MESA_HOME` and prints a
-   snippet without the key.
+The command creates a scoped credential for that profile in
+`$MESA_HOME/mcp-<profile>.json` and prints a configuration without a key.
+`MESA_HOME` defaults to `~/.mesa`. The local server loads that profile's key if
+`MESA_API_KEY` is unset. For an explicitly configured API, supply a dedicated
+key through the client's environment and set `MESA_BASE_URL`,
+`MESA_TENANT_ID`, `MESA_WORKSPACE_ID`, `MESA_DATASET_ID` and `MESA_ACTOR_ID`
+as needed. The profile and Core permissions both apply.
 
-```bash
-mesa mcp config claude-code
-mesa mcp config claude-desktop
-mesa mcp config codex
-mesa mcp config cursor
-mesa mcp config gemini
-mesa mcp config antigravity
-```
+## Tools and permissions
 
-(`mesa mcp-config` remains available as a backward-compatible alias that prints
-the generic JSON block.)
+| Profile | Tools | Local Core permissions |
+|---|---|---|
+| `read` | `mesa_health`, `mesa_list_datasets`, `mesa_list_documents`, `mesa_get_document`, `mesa_recall`, `mesa_read_text`, `mesa_read_passages`, `mesa_get_context`, `mesa_get_mutation_status` | Workspace `READER` and the configured actor's `SESSION_CREATE` permission for sessionless retrieval |
+| `write` | Read tools plus `mesa_remember` and `mesa_improve` | Workspace `WRITER` and `SESSION_CREATE` |
+| `admin` | Write tools plus `mesa_forget`, `mesa_rollback`, `mesa_replay` and `mesa_create_dataset` | Workspace `OWNER`, `SESSION_CREATE`, and `PURGE` and `ROLLBACK` on the default dataset. Core grants those dataset permissions to the creator of each new dataset. |
 
-Example JSON output (`claude-desktop`, `cursor`, `gemini`, `antigravity`;
-`claude-code` also adds `"type": "stdio"`):
+`mesa_ask` and `mesa_summarize` are available in any profile when Core has a
+language model configured for the authorized scope. They use that model to
+generate the result. For a local installation, run `mesa setup` and restart
+`mesa start` to configure it. `mesa_health` reports whether these tools are
+available. [Model setup](docs/configuration.md#local-model-setup)
 
-```json
-{
-  "mcpServers": {
-    "mesa": {
-      "command": "/absolute/path/to/mesa-mcp",
-      "args": [],
-      "env": {
-        "MESA_BASE_URL": "http://127.0.0.1:8000",
-        "MESA_HOME": "/absolute/path/to/.mesa",
-        "MESA_MCP_PROFILE": "read",
-        "MESA_TENANT_ID": "local",
-        "MESA_WORKSPACE_ID": "default",
-        "MESA_DATASET_ID": "default",
-        "MESA_ACTOR_ID": "local-agent"
-      }
-    }
-  }
-}
-```
+The host receives a destructive-action hint for purge, rollback and correction.
+Hosts choose how to present tool approvals. Purge and rollback also require a
+user response through MCP form elicitation by default. A client that cannot
+show this prompt receives a refusal. Set `MESA_MCP_CONFIRM_DESTRUCTIVE=false`
+in the MCP server environment to rely on host approval for these operations.
+`mesa_improve` accepts corrections to single-chunk revisions. Use the Core
+document ingestion command for a full replacement of a multi-chunk source.
 
-Example TOML output (`codex`):
+## Verify a source
 
-```toml
-[mcp_servers.mesa]
-command = "/absolute/path/to/mesa-mcp"
-args = []
+1. Use `mesa_list_datasets` to discover authorized datasets and their document
+   counts. `mesa_list_documents` accepts `limit` (1–100) and `offset`, and
+   returns `has_more`.
+2. Use `mesa_recall` to search. A date like `2026-01-01T00:00:00Z` in
+   `valid_at` selects the revision valid at that time. A hit can carry a
+   document title, revision, character span and PDF page or spreadsheet rows.
+3. Pass the hit's `dataset_id`, `document_id`, `revision_id`, `span.start` and
+   `span.end` to `mesa_read_text` using top-level `start` and `end`. Add
+   `context_chars` for adjacent text. `mesa_read_passages` accepts up to ten
+   such locators. Both tools cap the total requested range at 20,000 characters
+   including surrounding text.
 
-[mcp_servers.mesa.env]
-MESA_BASE_URL = "http://127.0.0.1:8000"
-MESA_HOME = "/absolute/path/to/.mesa"
-MESA_MCP_PROFILE = "read"
-MESA_TENANT_ID = "local"
-MESA_WORKSPACE_ID = "default"
-MESA_DATASET_ID = "default"
-MESA_ACTOR_ID = "local-agent"
-```
+`mesa_get_document` reports revision validity, readiness, any ingest failure,
+and whether an original is retained. For bytes use the
+[Core original-file endpoint](docs/api-reference.md). To ingest a file, use
+`mesa add <file>`.
 
-For answering or summaries, run `mesa setup` and restart `mesa start`.
-[Model setup](docs/configuration.md#local-model-setup)
+MCP results carry an object in `structuredContent` and the same JSON in a
+text block. Text, titles, file labels and model prose are marked as untrusted
+evidence. Character offsets refer to the underlying revision text before that
+wrapping. For a failed call, read `error.code` and `error.details` for the
+server detail, retry interval and next step when available.
 
-## Tools
+Non-LLM requests default to 10 seconds. Ask, summarize and adaptive context
+default to 120 seconds. Set `MESA_MCP_READ_TIMEOUT_SECONDS` or
+`MESA_MCP_LLM_TIMEOUT_SECONDS` in the MCP server environment to adjust them.
 
-`mesa-mcp` defaults to the `read` profile. Use `--profile write` to add
-remember and improve, or `--profile admin` to also enable purge, rollback,
-replay and dataset creation. Purge and rollback require a client with MCP form
-elicitation by default. The operator can set
-`MESA_MCP_CONFIRM_DESTRUCTIVE=false` to rely on the client's tool approval.
-Core grants still apply in every profile.
+## HTTP gateway
 
-- `mesa_health`: checks MESA API health and V4 capability without returning
-  credentials.
-- `mesa_recall`: searches authorized passages and wraps every returned passage as
-  untrusted data. Uses sessionless search and accepts optional `document_ids` (1..64
-  caller document IDs). Each recalled item includes `document_id`,
-  `revision_id`, `revision_number`, `chunk_id`, `span` (`{"start", "end"}`),
-  `valid_from`, and `valid_to`. PDF results carry `page`. XLSX results
-  carry `sheet`, `row_start`, and `row_end`.
-- `mesa_ask`: takes a `question` and returns a cited answer or `not_found: true`.
-  Accepts document and date filters. The defaults are `expand: none` and
-  `retrieval_mode: single`. Use a citation's `revision_id` and `span` to reopen
-  the exact text. PDF and XLSX citations also include the available location.
-- `mesa_summarize`: summarizes a single document revision (default: ACTIVE or
-  an explicit `revision_id`), naming the articles, sections, or pages relied on.
-- `mesa_get_context`: builds a token-bounded context bundle through the V4
-  `ContextBuilder` endpoint.
-- `mesa_remember`: stores new V4 document memory.
-- `mesa_improve`: creates a new revision of an existing V4 document.
-- `mesa_forget`: purges a document from the catalog.
+`mesa-mcp-gateway` exposes Streamable HTTP at `/mcp`. It serves the
+binding-scoped gateway catalog for the configured `MESA_MCP_PROFILE`. Gateway
+writes use an idempotency key and return an operation ID. Use
+`mesa_get_operation_status` to poll. A separate operator with the Core
+`ADMIN` control role decides pending operations through
+`mesa operations approve` or `mesa operations reject`.
 
-Add a file using `mesa add <file>`, then use its document ID to restrict recall
-or to request a summary. Ask and summarize surface the server's `no LLM configured`
-error when there is no chat model. [Answer and summary API](docs/api-reference.md#llm-answers-and-summaries) ·
-[Document text API](docs/api-reference.md#document-text-get-v4documentsdocument_idtext)
+Set `MESA_GATEWAY_CONTROL_DB` and `MESA_GATEWAY_ENCRYPTION_KEY` for the
+deployment. Provision a client token with `mesa-mcp-gateway credential issue`
+and pass it through the client's bearer-token configuration. Loopback hosts are
+allowed by default. For other hosts or browser clients set
+`MESA_GATEWAY_ALLOWED_HOSTS` and `MESA_GATEWAY_ALLOWED_ORIGINS` as JSON arrays.
 
-## Smoke check
-
-`mesa-mcp` speaks MCP JSON-RPC over stdio (logs go to stderr):
-
-```bash
-MESA_BASE_URL=http://127.0.0.1:8000 \
-MESA_API_KEY=... \
-mesa-mcp
-```
-
-Use an MCP client or MCP Inspector to initialize the process and call
-`mesa_health`.
-
-## Optional advanced mode: HTTP Gateway
-
-For multi-client environments that require server-side policies, operator
-approvals, and an activity audit log, MESA also ships the optional
-`mesa-mcp-gateway` HTTP/Streamable HTTP gateway.
-
-The gateway's `/mcp` endpoint accepts loopback Host headers by default.
-Set `MESA_GATEWAY_ALLOWED_HOSTS` and, for browser clients,
-`MESA_GATEWAY_ALLOWED_ORIGINS` to JSON arrays of the names and origins used
-by the deployment.
-
-Start the gateway after the MESA V4 API is ready, supplying a Fernet key in
-`MESA_GATEWAY_ENCRYPTION_KEY` and pointing `MESA_GATEWAY_CONTROL_DB` at the
-deployment database:
-
-```bash
-MESA_BASE_URL=http://127.0.0.1:8000 \
-MESA_GATEWAY_CONTROL_DB=/absolute/path/to/mesa-data/mesa.db \
-MESA_GATEWAY_ENCRYPTION_KEY=... \
-mesa-mcp-gateway
-```
-
-Every `/control/mcp/*` call requires an active authenticated principal and the
-server-side `ADMIN` control role, including loopback calls. See
-[control API authorization](docs/api-reference.md#mcp-control-api).
-
-### Operator approval (gateway mode)
-
-Grant the operator the server-side `ADMIN` control role, then approve or reject
-pending gateway operations by their public `operation_id`:
-
-```bash
-export MESA_STORAGE_ROOT=/absolute/path/to/mesa-data
-export MESA_GATEWAY_CONTROL_DB=$MESA_STORAGE_ROOT/mesa.db
-export MESA_PRINCIPAL_ID=memory-operator
-
-mesa-v4-admin --policy-db $MESA_STORAGE_ROOT/rbac_policy.db \
-  grant-control --principal $MESA_PRINCIPAL_ID
-mesa operations approve op_012345 --reason "source reviewed"
-mesa operations reject op_678901 --reason "insufficient provenance"
-```
-
-See [configuration](docs/configuration.md),
-[control API](docs/api-reference.md#mcp-control-api), and
-[getting started](docs/getting-started.md).
+[Gateway authorization and operator controls](docs/api-reference.md#mcp-control-api)
