@@ -300,7 +300,18 @@ class MesaMCPAdapter:
         if not self._v4_service:
             raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
         raw = await self._v4_service.v4_list_datasets()
-        return {"datasets": wrap_evidence_fields(raw["datasets"])}
+        datasets = [
+            {
+                **wrap_evidence_fields(item),
+                **(
+                    {"name": _wrap_text("name", item["name"])}
+                    if isinstance(item.get("name"), str) and item["name"]
+                    else {}
+                ),
+            }
+            for item in raw["datasets"]
+        ]
+        return {"datasets": datasets}
 
     async def mesa_list_documents(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not self._v4_service:
@@ -509,10 +520,11 @@ class MesaMCPAdapter:
     async def mesa_create_dataset(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not self._v4_service:
             raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
-        return await self._v4_service.v4_create_dataset(
+        raw = await self._v4_service.v4_create_dataset(
             _required_string(arguments, "dataset_id", max_length=128),
             arguments.get("dataset_name"),
         )
+        return wrap_evidence_fields(raw)
 
 
 def _required_string(arguments: dict[str, Any], field: str, *, max_length: int) -> str:

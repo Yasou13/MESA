@@ -154,7 +154,8 @@ _OUTPUTS = {
             _fields(
                 ("dataset_id", "document_count", "not_ready_count"),
                 dataset_id=_STRING,
-                dataset_name=_STRING,
+                name=_NULLABLE_STRING,
+                dataset_name=_NULLABLE_STRING,
                 document_count=_INT,
                 not_ready_count=_INT,
             )

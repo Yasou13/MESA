@@ -57,7 +57,12 @@ async def test_all_direct_tools_have_typed_results_and_equal_text_fallback():
     backend.v4_llm_available.return_value = True
     backend.v4_list_datasets.return_value = {
         "datasets": [
-            {"dataset_id": "default", "document_count": 1, "not_ready_count": 0}
+            {
+                "dataset_id": "default",
+                "name": f"Default {TAG_CLOSE}",
+                "document_count": 1,
+                "not_ready_count": 0,
+            }
         ]
     }
     document = {"document_id": "doc", "title": "Example", "status": "ACTIVE"}
@@ -102,6 +107,7 @@ async def test_all_direct_tools_have_typed_results_and_equal_text_fallback():
         "tenant_id": "default",
         "workspace_id": "default",
         "dataset_id": "data",
+        "dataset_name": f"Data {TAG_CLOSE}",
     }
     args_by_tool = {
         "mesa_health": {},
@@ -137,6 +143,13 @@ async def test_all_direct_tools_have_typed_results_and_equal_text_fallback():
             _assert_result(result, tool)
             if tool.name == "mesa_summarize":
                 assert result.structuredContent["summary"].count(TAG_CLOSE) == 1
+            if tool.name == "mesa_list_datasets":
+                assert (
+                    result.structuredContent["datasets"][0]["name"].count(TAG_CLOSE)
+                    == 1
+                )
+            if tool.name == "mesa_create_dataset":
+                assert result.structuredContent["dataset_name"].count(TAG_CLOSE) == 1
             if tool.name == "mesa_ask":
                 assert (
                     result.structuredContent["not_found"]

@@ -106,6 +106,8 @@ async def test_dated_search_opens_exact_csv_citation_and_keeps_scope(span_runtim
                     (d["dataset_id"], d["document_count"], d["not_ready_count"])
                     for d in datasets
                 ] == [("ds1", 2, 0)]
+                assert datasets[0]["name"].count(TAG_OPEN) == 1
+                assert datasets[0]["name"].count(TAG_CLOSE) == 1
                 first = await call("mesa_list_documents", {"limit": 1})
                 second = await call("mesa_list_documents", {"offset": 1, "limit": 1})
                 assert first["has_more"] and not second["has_more"]
