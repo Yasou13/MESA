@@ -18,8 +18,10 @@ from mesa_mcp.gateway import codex_transport
 from mesa_mcp.gateway.auth import GatewayPrincipal
 from mesa_mcp.server import create_mcp_server
 from mesa_mcp.v4_service import MesaHttpV4Service
+from mesa_memory.api import server
 from mesa_memory.api.server import AdapterFactory
 from mesa_memory.security.untrusted_memory import TAG_CLOSE
+from tests.test_p1803_citation_span_and_text import _drain_work
 from tests.test_p1803_citation_span_and_text import span_runtime as span_runtime
 from tests.test_p2105_mcp_reads import _service
 
@@ -320,3 +322,50 @@ async def test_llm_timeout_enforced_independently_of_sdk_request_override():
             assert isinstance(caught.value.__cause__, TimeoutError)
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_idempotent_rollback_and_post_rollback_forget_match_output_schema(
+    span_runtime,
+):
+    async with span_runtime() as env:
+        await server.state.access_control.grant_dataset_permission(
+            "owner-principal",
+            tenant_id="t1",
+            dataset_id="ds1",
+            permission="ROLLBACK",
+        )
+        settings, backend = await _service("owner-key", profile="admin")
+        settings = settings.model_copy(update={"confirm_destructive": False})
+        app = create_mcp_server(AsyncMock(), settings, backend)
+        try:
+            async with create_connected_server_and_client_session(app) as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                created = await client.call_tool(
+                    "mesa_remember",
+                    {"document_id": "rb-doc", "content": "Ephemeral rollback note."},
+                )
+                _assert_result(created, tools["mesa_remember"])
+                mutation_id = created.structuredContent["mutation_id"]
+                await _drain_work(env["dao"])
+
+                first_rb = await client.call_tool(
+                    "mesa_rollback", {"mutation_id": mutation_id}
+                )
+                _assert_result(first_rb, tools["mesa_rollback"])
+                await _drain_work(env["dao"])
+
+                repeat_rb = await client.call_tool(
+                    "mesa_rollback", {"mutation_id": mutation_id}
+                )
+                _assert_result(repeat_rb, tools["mesa_rollback"])
+                assert repeat_rb.structuredContent["state"] == "ROLLED_BACK"
+
+                purged = await client.call_tool(
+                    "mesa_forget", {"document_id": "rb-doc"}
+                )
+                _assert_result(purged, tools["mesa_forget"])
+                assert purged.structuredContent["state"] == "PURGED"
+                assert purged.structuredContent["pipeline_runs"] == []
+        finally:
+            await backend.close()

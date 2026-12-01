@@ -5708,7 +5708,11 @@ class MemoryDAO:
                 raise ValueError("unknown pipeline run")
             if run["state"] == "ROLLED_BACK":
                 await db.commit()
-                return {"pipeline_run_id": pipeline_run_id, "cleanup_count": 0}
+                return {
+                    "pipeline_run_id": pipeline_run_id,
+                    "cleanup_count": 0,
+                    "state": "ROLLED_BACK",
+                }
             async with db.execute(
                 "SELECT DISTINCT r.document_id, r.revision_id, r.status "
                 "FROM memory_mutations m "
