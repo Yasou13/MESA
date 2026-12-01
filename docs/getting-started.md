@@ -233,7 +233,7 @@ PY
 Generate a read-only MCP configuration for Codex.
 
 ```bash
-mesa mcp config codex --profile read > "$MESA_HOME/mesa-mcp.toml"
+(umask 077; mesa mcp config codex --profile read > "$MESA_HOME/mesa-mcp.toml")
 ```
 
 Paste the snippet into your MCP configuration. The MCP server loads its scoped

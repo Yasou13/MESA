@@ -19,7 +19,7 @@ from starlette.types import Receive, Scope, Send
 
 from ..configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
 from ..confirmation import confirm_destructive_call
-from ..contracts import describe_tool, tool_content, tool_error
+from ..contracts import describe_tool, tool_content, tool_error, validate_tool_arguments
 from ..errors import MCPError
 from ..security import MEMORY_TYPES
 from .auth import GatewayAuth, GatewayPrincipal
@@ -124,19 +124,20 @@ def _create_server(
 ) -> Server:
     app = Server("mesa-codex-gateway", version="0.3.0")
     tools = [tool for tool in _tools() if tool_in_profile(tool.name, settings.profile)]
-    available = {tool.name for tool in tools}
+    available = {tool.name: tool for tool in tools}
 
     @app.list_tools()  # type: ignore[untyped-decorator]
     async def list_tools() -> list[types.Tool]:
         return tools
 
-    @app.call_tool()  # type: ignore[untyped-decorator]
+    @app.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(
         name: str, arguments: dict[str, Any] | None
     ) -> types.CallToolResult | tuple[list[types.TextContent], dict[str, Any]]:
         try:
             if name not in available:
                 raise MCPError("NOT_FOUND", "Tool is unavailable in this MCP profile.")
+            validate_tool_arguments(available[name], arguments or {})
             if settings.confirm_destructive and name in CONFIRM_TOOLS:
                 await confirm_destructive_call(app, name, arguments or {})
             principal = _principal.get()

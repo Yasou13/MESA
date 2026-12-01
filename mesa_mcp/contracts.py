@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from jsonschema import Draft202012Validator
 from mcp import types
 
 from .configuration import ADMIN_TOOLS, WRITE_TOOLS
@@ -287,6 +288,25 @@ def describe_tool(tool: types.Tool, *, gateway: bool = False) -> types.Tool:
 
 def tool_content(value: dict[str, Any]) -> list[types.TextContent]:
     return [types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))]
+
+
+def validate_tool_arguments(tool: types.Tool, arguments: dict[str, Any]) -> None:
+    error = next(Draft202012Validator(tool.inputSchema).iter_errors(arguments), None)
+    if error is None:
+        return
+    field = ".".join(str(part) for part in error.absolute_path) or "arguments"
+    if error.validator == "required":
+        missing = [name for name in error.validator_value if name not in error.instance]
+        message = f"Missing required fields in {field}: {', '.join(missing)}."
+    else:
+        message = (
+            f"{field} does not meet the tool schema's {error.validator} constraint."
+        )
+    raise MCPError(
+        "INVALID_ARGUMENT",
+        message,
+        details={"next_step": "Check the tool's input schema and correct this field."},
+    )
 
 
 def tool_error(error: MCPError) -> types.CallToolResult:
