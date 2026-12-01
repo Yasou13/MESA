@@ -20,9 +20,10 @@ file locations and handles upload retries and provider failures more clearly.
   has a language model configured. Model-backed operations default to a
   120-second MCP timeout.
 - Purge and rollback request user confirmation through MCP elicitation by
-  default. Corrections to multi-chunk documents are refused. The HTTP
-  gateway enforces Host and Origin allowlists and dispatches the tools it
-  advertises for its profile. The stdio bridge has been removed.
+  default; set `MESA_MCP_CONFIRM_DESTRUCTIVE=false` to skip server elicitation
+  and rely on host tool approval. Corrections to multi-chunk documents are
+  refused. The HTTP gateway enforces Host and Origin allowlists and dispatches
+  the tools it advertises for its profile. The stdio bridge has been removed.
 
 [MCP tools, profiles and client examples](../README_MCP.md)
 

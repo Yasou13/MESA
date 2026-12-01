@@ -31,8 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - MCP defaults to `read`, with explicit `write` and `admin` profiles. Each local
   profile gets its own key. Generated client configurations carry no API key.
-  Purge and rollback require form elicitation by default. The HTTP gateway
-  validates Host and Origin, and the stdio bridge has been removed.
+  Purge and rollback require form elicitation by default
+  (`MESA_MCP_CONFIRM_DESTRUCTIVE=false` skips server elicitation). The HTTP
+  gateway validates Host and Origin, and the stdio bridge has been removed.
 - MCP tools publish structured result schemas and a JSON text fallback. Errors
   surface validation detail, retry guidance and provider state. Model-backed
   tools are discoverable when the server model is configured. Separate
