@@ -21,7 +21,12 @@ from .adapter import (
     MesaMCPAdapter,
     wrap_evidence_fields,
 )
-from .configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
+from .configuration import (
+    CONFIRM_TOOLS,
+    MCPSettings,
+    tool_in_profile,
+    warn_removed_mcp_env_vars,
+)
 from .confirmation import confirm_destructive_call
 from .contracts import (
     LLM_TOOLS,
@@ -131,6 +136,7 @@ def create_mcp_server(
 def create_application() -> tuple[Server, MCPSettings]:
     settings = MCPSettings()
     logging.basicConfig(stream=sys.stderr, level=settings.log_level)
+    warn_removed_mcp_env_vars()
 
     v4_svc = MesaHttpV4Service(settings)
 

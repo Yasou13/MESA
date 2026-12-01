@@ -12,9 +12,15 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import ElicitResult
 
 from mesa_mcp import cli
-from mesa_mcp.configuration import MCPSettings, profile_credentials_path
+from mesa_mcp.configuration import (
+    REMOVED_MCP_ENV_VARS,
+    MCPSettings,
+    profile_credentials_path,
+    warn_removed_mcp_env_vars,
+)
 from mesa_mcp.local_cli import handle_local_command, provision_credentials
 from mesa_mcp.server import create_mcp_server
+from mesa_memory.config import REMOVED_IGNORED_MESA_ENV_VARS, warn_removed_env_vars
 from mesa_memory.security.api_keys import APIKeyStore
 from mesa_memory.security.rbac import AccessControl
 
@@ -202,3 +208,49 @@ async def test_local_configs_use_distinct_least_privilege_keys(
         await asyncio.to_thread(handle_local_command, args)
         assert MCPSettings(profile=profile).api_key == key
         capsys.readouterr()
+
+
+@pytest.mark.asyncio
+async def test_confirm_destructive_env_switch_skips_elicitation_and_keeps_hint(
+    monkeypatch,
+):
+    monkeypatch.setenv("MESA_MCP_PROFILE", "admin")
+    monkeypatch.setenv("MESA_MCP_CONFIRM_DESTRUCTIVE", "false")
+    settings = MCPSettings()
+    assert settings.profile == "admin"
+    assert settings.confirm_destructive is False
+    backend = AsyncMock()
+    backend.v4_forget.return_value = {"document_id": "doc", "state": "PURGED"}
+    backend.v4_rollback.return_value = {
+        "pipeline_run_id": "pipeline",
+        "state": "ROLLED_BACK",
+    }
+    server = create_mcp_server(AsyncMock(), settings, backend)
+    async with create_connected_server_and_client_session(server) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        for name, args in (
+            ("mesa_forget", {"document_id": "doc"}),
+            ("mesa_rollback", {"mutation_id": "mut"}),
+        ):
+            assert tools[name].annotations.destructiveHint is True
+            result = await client.call_tool(name, args)
+            assert not result.isError
+    backend.v4_forget.assert_awaited_once()
+    backend.v4_rollback.assert_awaited_once()
+
+
+def test_removed_mcp_env_vars_warn_and_are_ignored(monkeypatch, caplog):
+    assert set(REMOVED_MCP_ENV_VARS) <= set(REMOVED_IGNORED_MESA_ENV_VARS)
+    for var in REMOVED_MCP_ENV_VARS:
+        monkeypatch.setenv(var, "legacy-value")
+    settings = MCPSettings()
+    assert settings.profile == "read"
+    with caplog.at_level("WARNING"):
+        warn_removed_mcp_env_vars()
+    for var in REMOVED_MCP_ENV_VARS:
+        assert f"'{var}' has been removed and is ignored" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        warn_removed_env_vars()
+    for var in REMOVED_MCP_ENV_VARS:
+        assert f"'{var}' has been removed and is ignored" in caplog.text

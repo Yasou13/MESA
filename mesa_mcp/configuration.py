@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -12,6 +13,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+logger = logging.getLogger(__name__)
+
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
 MCPProfile = Literal["read", "write", "admin"]
 MCP_PROFILES = ("read", "write", "admin")
@@ -20,6 +23,25 @@ ADMIN_TOOLS = frozenset(
     {"mesa_forget", "mesa_rollback", "mesa_replay", "mesa_create_dataset"}
 )
 CONFIRM_TOOLS = frozenset({"mesa_forget", "mesa_rollback"})
+REMOVED_MCP_ENV_VARS: tuple[str, ...] = (
+    "MESA_TRANSPORT",
+    "MESA_GATEWAY_URL",
+    "MESA_HEARTBEAT_INTERVAL",
+    "MESA_MIN_SCORE",
+    "MESA_NAMESPACE",
+    "MESA_PROJECT_ID",
+    "MESA_SEARCH_MAX_LIMIT",
+)
+
+
+def warn_removed_mcp_env_vars() -> None:
+    """Log one warning per removed MCP env var present and ignore it (D71)."""
+    for var in REMOVED_MCP_ENV_VARS:
+        if var in os.environ:
+            logger.warning(
+                "Environment variable '%s' has been removed and is ignored.",
+                var,
+            )
 
 
 def tool_in_profile(name: str, profile: MCPProfile) -> bool:

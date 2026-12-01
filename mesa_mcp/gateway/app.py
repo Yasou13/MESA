@@ -17,7 +17,12 @@ from fastapi.responses import JSONResponse
 from mesa_storage.schemas import initialize_schema
 from mesa_storage.sqlite_engine import AsyncEngine
 
-from ..configuration import CONFIRM_TOOLS, MCPSettings, tool_in_profile
+from ..configuration import (
+    CONFIRM_TOOLS,
+    MCPSettings,
+    tool_in_profile,
+    warn_removed_mcp_env_vars,
+)
 from ..errors import MCPError
 from ..v4_service import MesaHttpV4Service
 from ..workspace import workspace_fingerprint
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 def create_gateway_app(settings: MCPSettings | None = None) -> FastAPI:
     settings = settings or MCPSettings()
+    warn_removed_mcp_env_vars()
     if not settings.gateway_encryption_key:
         raise ValueError("MESA_GATEWAY_ENCRYPTION_KEY is required")
     engine = AsyncEngine(str(settings.gateway_control_db))
