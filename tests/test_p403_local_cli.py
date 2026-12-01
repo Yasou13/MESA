@@ -5,7 +5,7 @@ import json
 import os
 import stat
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -123,12 +123,22 @@ def test_resolve_mcp_server_entry_finds_exe_on_windows(tmp_path, monkeypatch):
     fake_mcp = scripts_dir / "mesa-mcp.exe"
     fake_mcp.write_text("", encoding="utf-8")
 
-    monkeypatch.setenv("MESA_HOME", str(tmp_path / "home"))
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "credentials.json").write_text(json.dumps({
+        "base_url": "http://127.0.0.1:8000",
+        "tenant_id": "local",
+        "workspace_id": "default",
+        "dataset_id": "default",
+        "agent_id": "local-agent",
+    }), encoding="utf-8")
+    monkeypatch.setenv("MESA_HOME", str(home))
+    monkeypatch.setattr("mesa_mcp.local_cli._provision_mcp_profile", AsyncMock())
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "executable", str(fake_python))
     monkeypatch.setattr("shutil.which", lambda _name: None)
 
-    cmd, _env = _resolve_mcp_server_entry()
+    cmd, _env = _resolve_mcp_server_entry("read")
     assert cmd == str(fake_mcp.resolve())
 
 
@@ -165,20 +175,23 @@ def test_mcp_config_output(tmp_path, monkeypatch, capsys):
         encoding="utf-8",
     )
     monkeypatch.setenv("MESA_HOME", str(home))
+    provision = AsyncMock()
+    monkeypatch.setattr("mesa_mcp.local_cli._provision_mcp_profile", provision)
 
-    mcp_config_command(argparse.Namespace())
+    mcp_config_command(cli._parser().parse_args(["mcp-config"]))
     captured = capsys.readouterr()
 
-    # Warning on stderr
-    assert "Warning: the configuration below contains your MESA API key in plaintext." in captured.err
-
-    # Valid JSON on stdout
+    provision.assert_awaited_once()
+    assert provision.await_args.args[2] == "read"
+    assert "sec-mcp-key" not in captured.out and "sec-mcp-key" not in captured.err
     config = json.loads(captured.out)
     server_entry = config["mcpServers"]["mesa"]
     assert "command" in server_entry
     env = server_entry["env"]
     assert env["MESA_BASE_URL"] == "http://127.0.0.1:8123"
-    assert env["MESA_API_KEY"] == "sec-mcp-key"
+    assert "MESA_API_KEY" not in env
+    assert env["MESA_MCP_PROFILE"] == "read"
+    assert env["MESA_HOME"] == str(home)
     assert env["MESA_TENANT_ID"] == "test-tenant"
     assert env["MESA_WORKSPACE_ID"] == "test-ws"
     assert env["MESA_DATASET_ID"] == "test-ds"
