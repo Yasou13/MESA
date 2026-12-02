@@ -133,6 +133,7 @@ def test_resolve_mcp_server_entry_finds_exe_on_windows(tmp_path, monkeypatch):
         "agent_id": "local-agent",
     }), encoding="utf-8")
     monkeypatch.setenv("MESA_HOME", str(home))
+    monkeypatch.delenv("MESA_STORAGE_ROOT", raising=False)
     monkeypatch.setattr("mesa_mcp.local_cli._provision_mcp_profile", AsyncMock())
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "executable", str(fake_python))
@@ -175,6 +176,7 @@ def test_mcp_config_output(tmp_path, monkeypatch, capsys):
         encoding="utf-8",
     )
     monkeypatch.setenv("MESA_HOME", str(home))
+    monkeypatch.delenv("MESA_STORAGE_ROOT", raising=False)
     provision = AsyncMock()
     monkeypatch.setattr("mesa_mcp.local_cli._provision_mcp_profile", provision)
 

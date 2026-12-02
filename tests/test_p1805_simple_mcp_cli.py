@@ -56,13 +56,14 @@ def test_mesa_mcp_config_prints_valid_snippet_without_writing_files(
     client_name: str, tmp_path: Path, monkeypatch, capsys
 ) -> None:
     mesa_home = tmp_path / "mesa_home"
+    monkeypatch.setenv("MESA_HOME", str(mesa_home))
+    monkeypatch.delenv("MESA_STORAGE_ROOT", raising=False)
     owner = asyncio.run(provision_credentials(mesa_home, mesa_home / "data", 8123))
     creds_path = mesa_home / "credentials.json"
     original_credentials = creds_path.read_bytes()
     capsys.readouterr()
     workdir = tmp_path / "empty_cwd"
     workdir.mkdir()
-    monkeypatch.setenv("MESA_HOME", str(mesa_home))
     monkeypatch.chdir(workdir)
 
     args = cli._parser().parse_args(["mcp", "config", client_name])
