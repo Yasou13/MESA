@@ -172,7 +172,7 @@ async def test_mcp_v4_service_forwards_adaptive_mode_to_client() -> None:
     client.start_session.return_value = {"session_id": "session"}
     client.get_context.return_value = {"context": "ok"}
     service = MesaHttpV4Service(MCPSettings(api_key="test", use_v4=True))
-    service._http_client = client
+    service._llm_client = client
 
     await service.v4_context(query="q", retrieval_mode="adaptive")
 

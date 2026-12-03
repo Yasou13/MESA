@@ -16,6 +16,7 @@ from mesa_memory.security.input_validation import validate_write_payload
 from mesa_memory.security.untrusted_memory import render_untrusted_memory
 from mesa_storage.sqlite_engine import AsyncEngine
 
+from ..adapter import wrap_evidence_fields
 from ..bounded_cache import BoundedLRUCache
 from ..errors import MCPError
 from ..security import MEMORY_TYPES
@@ -460,6 +461,10 @@ class GatewayOperationService:
             raise MCPError(
                 "INVALID_ARGUMENT", "memory_types must be an array of strings"
             )
+        temporal = {
+            key: arguments[key] for key in ("valid_at", "valid_from", "valid_to")
+            if arguments.get(key) is not None
+        }
         policy_version = await self._policy_cache_version()
         key = hashlib.sha256(
             json.dumps(
@@ -472,6 +477,7 @@ class GatewayOperationService:
                     sorted(include_types or []),
                     policy_version,
                     profile["revision"],
+                    temporal,
                 ],
                 sort_keys=True,
             ).encode()
@@ -483,7 +489,7 @@ class GatewayOperationService:
         if task is None:
             task = asyncio.create_task(
                 self._fetch_recall(
-                    binding, client, query, limit, mode, token_budget, include_types
+                    binding, client, query, limit, mode, token_budget, include_types, temporal
                 )
             )
             self._inflight_recalls[key] = task
@@ -510,7 +516,7 @@ class GatewayOperationService:
             "span": memory.get("span"),
             **{
                 key: memory[key]
-                for key in ("page", "sheet", "row_start", "row_end")
+                for key in ("page", "sheet", "row_start", "row_end", "dataset_id", "title", "legal_items")
                 if key in memory
             },
             "valid_from": str(memory.get("valid_from") or ""),
@@ -523,7 +529,7 @@ class GatewayOperationService:
             formatted["provenance"] = _provenance_ids(memory["provenance"])
         if "memory_type" in memory:
             formatted["memory_type"] = memory["memory_type"]
-        return formatted
+        return wrap_evidence_fields({key: value for key, value in formatted.items() if key != "content"}) | {"content": wrapped}
 
     async def _fetch_recall(
         self,
@@ -534,6 +540,7 @@ class GatewayOperationService:
         mode: str,
         token_budget: int,
         include_types: list[str] | None,
+        temporal: dict[str, Any],
     ) -> dict[str, Any]:
         results = await self._breaker.call(
             lambda: self._v4.v4_recall(
@@ -543,8 +550,13 @@ class GatewayOperationService:
                 actor_id=client["principal_id"],
                 query=query,
                 limit=limit,
+                **temporal,
             )
         )
+        metadata = {
+            "has_more": bool(getattr(results, "has_more", False)),
+            "degraded_sources": list(getattr(results, "degraded_sources", [])),
+        }
         memories = results if isinstance(results, list) else []
         if include_types is not None:
             memories = [
@@ -558,6 +570,7 @@ class GatewayOperationService:
                 "status": "SUCCESS",
                 "memories": wrapped_memories,
                 "total": len(wrapped_memories),
+                **metadata,
             }
         seen: set[str] = set()
         packed: list[dict[str, Any]] = []
@@ -570,7 +583,9 @@ class GatewayOperationService:
             seen.add(digest)
             packed.append(memory)
             remaining -= len(content)
-        context_text = render_untrusted_memory([("Retrieved Project Memories", packed)])
+        context_text = render_untrusted_memory([
+            ("Retrieved Project Memories", [{"content": memory["content"]} for memory in packed])
+        ])
         wrapped_packed = [self._format_gateway_memory(m) for m in packed]
         return {
             "status": "SUCCESS",
@@ -578,6 +593,7 @@ class GatewayOperationService:
             "memories": wrapped_packed,
             "estimated_tokens": (token_budget * 4 - remaining + 3) // 4,
             "truncated": len(packed) < len(memories),
+            **metadata,
         }
 
     async def _create_operation(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from collections.abc import Iterator
 from pathlib import PurePath
@@ -30,14 +32,23 @@ class DocumentTextTooLargeError(DocumentFileError):
     """The extracted text exceeded the document admission limit."""
 
 
-def _pdf(file: BinaryIO) -> Iterator[tuple[str, int, str | None]]:
+def _pdf(
+    file: BinaryIO, stats: dict[str, int] | None = None
+) -> Iterator[tuple[str, int, str | None]]:
     reader = PdfReader(file)
     if reader.is_encrypted:
         raise DocumentFileError("Encrypted PDFs are not supported.")
+    total_pages = len(reader.pages)
+    empty_pages = 0
     for number, page in enumerate(reader.pages, start=1):
-        text = page.extract_text().strip()
+        text = (page.extract_text() or "").strip()
         if text:
             yield text, number, None
+        else:
+            empty_pages += 1
+    if stats is not None:
+        stats["page_count"] = total_pages
+        stats["empty_page_count"] = empty_pages
 
 
 def _word_blocks(blocks: Iterator[Paragraph | Table]) -> Iterator[str]:
@@ -73,6 +84,42 @@ def _xlsx(file: BinaryIO) -> Iterator[tuple[str, int, str | None]]:
                 yield "\n".join(pairs), number, sheet.title
     finally:
         workbook.close()
+
+
+def _detect_csv_delimiter(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            if "," in line:
+                return ","
+            if ";" in line:
+                return ";"
+            if "\t" in line:
+                return "\t"
+            return ","
+    return ","
+
+
+def _csv(file: BinaryIO, sheet_name: str) -> Iterator[tuple[str, int, str | None]]:
+    raw = file.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise DocumentFileError("The CSV file exceeds 50 MB.")
+    raw = raw.removeprefix(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    delimiter = _detect_csv_delimiter(text)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    headers: list[str] | None = None
+    for number, values in enumerate(reader, start=1):
+        if not any(cell.strip() for cell in values):
+            continue
+        if headers is None:
+            headers = [cell.strip() for cell in values]
+            continue
+        pairs = (
+            f"{headers[i] if i < len(headers) and headers[i] else f'Column {i + 1}'}: {cell.strip()}"
+            for i, cell in enumerate(values)
+            if cell.strip()
+        )
+        yield "\n".join(pairs), number, sheet_name
 
 
 class _UdfTreeBuilder(ElementTree.TreeBuilder):
@@ -121,7 +168,7 @@ def _extract_segments(
     return "".join(parts), locations
 
 
-def _sanitize_upload_filename(filename: str) -> str:
+def sanitize_upload_filename(filename: str) -> str:
     """Validate and extract only the safe basename of an uploaded filename."""
     if not filename or _FILENAME_CONTROL_RE.search(filename):
         raise DocumentFileError("Invalid file name.")
@@ -132,15 +179,18 @@ def _sanitize_upload_filename(filename: str) -> str:
     return basename
 
 
-def extract_document_file(
+_sanitize_upload_filename = sanitize_upload_filename
+
+
+def extract_document_file_with_metadata(
     file: BinaryIO, filename: str
-) -> tuple[str, DocumentLocations]:
-    """Extract text without changing the original file or retaining its bytes."""
+) -> tuple[str, DocumentLocations, dict[str, int]]:
+    """Extract text, locations, and file-level metadata (e.g. PDF page counts)."""
     safe_name = _sanitize_upload_filename(filename)
     extension = PurePath(safe_name).suffix.lower()
-    if extension not in {".pdf", ".docx", ".udf", ".xlsx", ".txt", ".md"}:
+    if extension not in {".pdf", ".docx", ".udf", ".xlsx", ".csv", ".txt", ".md"}:
         raise DocumentFileError(
-            "Supported files are PDF, DOCX, UDF, XLSX, TXT, and MD."
+            "Supported files are PDF, DOCX, UDF, XLSX, CSV, TXT, and MD."
         )
     try:
         if extension in {".docx", ".xlsx", ".udf"}:
@@ -157,15 +207,30 @@ def extract_document_file(
                 if sum(entry.file_size for entry in entries) > MAX_FILE_BYTES:
                     raise DocumentFileError("The file expands to more than 50 MB.")
         if extension == ".pdf":
-            text, locations = _extract_segments(_pdf(file))
+            pdf_stats: dict[str, int] = {}
+            text, locations = _extract_segments(_pdf(file, pdf_stats))
             if not text:
-                raise DocumentFileError("The PDF has no extractable text layer.")
-            return text, locations
+                total_pages = pdf_stats.get("page_count", 0)
+                if total_pages > 0:
+                    raise DocumentFileError(
+                        f"The PDF has no extractable text layer "
+                        f"(all {total_pages} page(s) are empty; it may be scanned)."
+                    )
+                raise DocumentFileError(
+                    "The PDF has no extractable text layer (0 pages)."
+                )
+            return text, locations, pdf_stats
         if extension == ".xlsx":
             text, locations = _extract_segments(_xlsx(file))
             if not text:
                 raise DocumentFileError("The spreadsheet contains no data rows.")
-            return text, locations
+            return text, locations, {}
+        if extension == ".csv":
+            sheet_name = PurePath(safe_name).stem or "csv"
+            text, locations = _extract_segments(_csv(file, sheet_name))
+            if not text:
+                raise DocumentFileError("The CSV file contains no data rows.")
+            return text, locations, {}
         if extension == ".docx":
             parts: list[str] = []
             size = 0
@@ -194,4 +259,12 @@ def extract_document_file(
         raise DocumentFileError("The file contains no text.")
     if len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES:
         raise DocumentTextTooLargeError()
-    return text, []
+    return text, [], {}
+
+
+def extract_document_file(
+    file: BinaryIO, filename: str
+) -> tuple[str, DocumentLocations]:
+    """Extract text and file coordinates without modifying the input stream."""
+    text, locations, _meta = extract_document_file_with_metadata(file, filename)
+    return text, locations

@@ -29,13 +29,18 @@ from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import aiosqlite
 
 from mesa_storage import legal_rules
-from mesa_storage.document_locations import DocumentLocations, document_citation
+from mesa_storage.document_locations import (
+    DocumentLocations,
+    document_citation,
+    document_locations_for_range,
+)
 from mesa_storage.error_messages import format_failure_error
 from mesa_storage.legal_identity import (
     LegalEntityResolver,
@@ -43,6 +48,7 @@ from mesa_storage.legal_identity import (
     normalize_law_name,
     normalize_turkish,
 )
+from mesa_storage.originals import delete_original, original_path
 from mesa_storage.rebuild_health import RebuildHealthReader
 from mesa_storage.repositories.catalog import (
     CatalogIdentityNotFoundError,
@@ -738,6 +744,14 @@ class MemoryDAO:
         return self._canonical_v4_writes_enabled
 
     @property
+    def storage_root(self) -> Path:
+        """Directory holding the canonical SQLite database and original blobs."""
+        raw = str(self._sql.db_path)
+        if raw == ":memory:":
+            raise RuntimeError("in-memory SQLite database has no storage_root")
+        return Path(raw).resolve().parent
+
+    @property
     def embedding_enabled(self) -> bool:
         """Whether this runtime may produce or query semantic vectors."""
         return self._embedding_enabled
@@ -947,6 +961,10 @@ class MemoryDAO:
         supersedes_revision_id: str | None = None,
         chunking_plan: str | None = None,
         source_locations: DocumentLocations | None = None,
+        original_sha256: str | None = None,
+        original_filename: str | None = None,
+        original_content_type: str | None = None,
+        original_size_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Create one immutable document revision and retain its predecessor."""
         normalized_hash = content_hash.strip().casefold()
@@ -1007,7 +1025,9 @@ class MemoryDAO:
                 "INSERT OR IGNORE INTO document_revisions "
                 "(revision_id, tenant_id, document_id, revision_number, content_hash, "
                 "status, supersedes_revision_id, declared_content_hash, chunking_plan, "
-                "source_locations_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "source_locations_json, original_sha256, original_filename, "
+                "original_content_type, original_size_bytes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     revision_id,
                     tenant_id,
@@ -1021,6 +1041,10 @@ class MemoryDAO:
                     normalized_hash,
                     chunking_plan,
                     json.dumps(source_locations) if source_locations else None,
+                    original_sha256,
+                    original_filename,
+                    original_content_type,
+                    original_size_bytes,
                 ),
             )
             async with db.execute(
@@ -1060,6 +1084,14 @@ class MemoryDAO:
         locations_json = result.pop("source_locations_json")
         if locations_json:
             result["source_locations"] = json.loads(locations_json)
+        for orig_col in (
+            "original_sha256",
+            "original_filename",
+            "original_content_type",
+            "original_size_bytes",
+        ):
+            if result.get(orig_col) is None:
+                result.pop(orig_col, None)
         return result
 
     async def list_v4_revisions(
@@ -1210,7 +1242,7 @@ class MemoryDAO:
                     db, tenant_id=tenant_id, kind="revision", external_id=revision_id
                 )
                 async with db.execute(
-                    "SELECT revision_id, revision_number, status "
+                    "SELECT revision_id, revision_number, status, source_locations_json "
                     "FROM document_revisions "
                     "WHERE tenant_id = ? AND document_id = ? AND revision_id = ?",
                     (tenant_id, physical_document, physical_revision),
@@ -1221,7 +1253,7 @@ class MemoryDAO:
                 external_revision_id = revision_id
             else:
                 async with db.execute(
-                    "SELECT revision_id, revision_number, status "
+                    "SELECT revision_id, revision_number, status, source_locations_json "
                     "FROM document_revisions "
                     "WHERE tenant_id = ? AND document_id = ? AND status = 'ACTIVE' "
                     "ORDER BY revision_number DESC LIMIT 1",
@@ -1256,6 +1288,22 @@ class MemoryDAO:
         slice_end = total_length if end is None else min(end, total_length)
         if slice_start > slice_end:
             slice_start = slice_end
+        raw_locations = rev_row["source_locations_json"]
+        parsed_locations: DocumentLocations = []
+        if raw_locations:
+            try:
+                loaded = json.loads(str(raw_locations))
+                if isinstance(loaded, list):
+                    parsed_locations = [
+                        (int(item[0]), int(item[1]), item[2])
+                        for item in loaded
+                        if isinstance(item, (list, tuple)) and len(item) == 3
+                    ]
+            except (TypeError, ValueError):
+                parsed_locations = []
+        range_locations = document_locations_for_range(
+            parsed_locations, slice_start, slice_end
+        )
         return {
             "document_id": external_document_id,
             "revision_id": external_revision_id,
@@ -1265,6 +1313,98 @@ class MemoryDAO:
             "start": slice_start,
             "end": slice_end,
             "text": full_text[slice_start:slice_end],
+            "locations": range_locations,
+        }
+
+    async def get_v4_document_original(
+        self,
+        *,
+        tenant_id: str,
+        dataset_id: str,
+        document_id: str,
+        revision_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a revision's retained original file blob and metadata (D127)."""
+        external_document_id = document_id
+        async with self._sql.connection() as db:
+            physical_dataset = await self._catalog.resolve_id_in_tx(
+                db, tenant_id=tenant_id, kind="dataset", external_id=dataset_id
+            )
+            physical_document = await self._catalog.resolve_id_in_tx(
+                db, tenant_id=tenant_id, kind="document", external_id=document_id
+            )
+            async with db.execute(
+                "SELECT status FROM documents "
+                "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ?",
+                (tenant_id, physical_dataset, physical_document),
+            ) as cursor:
+                doc_row = await cursor.fetchone()
+            if doc_row is None:
+                raise CatalogIdentityNotFoundError("document not found in dataset")
+            if str(doc_row["status"]) == "PURGED":
+                raise ValueError("document is purged")
+
+            if revision_id is not None:
+                physical_revision = await self._catalog.resolve_id_in_tx(
+                    db, tenant_id=tenant_id, kind="revision", external_id=revision_id
+                )
+                async with db.execute(
+                    "SELECT revision_id, revision_number, status, original_sha256, "
+                    "original_filename, original_content_type, original_size_bytes "
+                    "FROM document_revisions "
+                    "WHERE tenant_id = ? AND document_id = ? AND revision_id = ?",
+                    (tenant_id, physical_document, physical_revision),
+                ) as cursor:
+                    rev_row = await cursor.fetchone()
+                if rev_row is None:
+                    raise CatalogIdentityNotFoundError("revision not found for document")
+                external_revision_id = revision_id
+            else:
+                async with db.execute(
+                    "SELECT revision_id, revision_number, status, original_sha256, "
+                    "original_filename, original_content_type, original_size_bytes "
+                    "FROM document_revisions "
+                    "WHERE tenant_id = ? AND document_id = ? AND status = 'ACTIVE' "
+                    "ORDER BY revision_number DESC LIMIT 1",
+                    (tenant_id, physical_document),
+                ) as cursor:
+                    rev_row = await cursor.fetchone()
+                if rev_row is None:
+                    raise CatalogIdentityNotFoundError("no active revision for document")
+                physical_revision = str(rev_row["revision_id"])
+                resolved_ext = await self._catalog.external_id_in_tx(
+                    db,
+                    tenant_id=tenant_id,
+                    kind="revision",
+                    physical_id=physical_revision,
+                )
+                external_revision_id = resolved_ext or physical_revision
+
+            if str(rev_row["status"]) == "PURGED":
+                raise ValueError("revision is purged")
+
+        sha256 = str(rev_row["original_sha256"] or "").strip()
+        if not sha256:
+            raise CatalogIdentityNotFoundError("no original file stored for revision")
+        blob_path = original_path(self.storage_root, sha256)
+        if blob_path.is_symlink() or not blob_path.is_file():
+            raise CatalogIdentityNotFoundError("original file blob is unavailable")
+        size_bytes = (
+            int(rev_row["original_size_bytes"])
+            if rev_row["original_size_bytes"] is not None
+            else blob_path.stat().st_size
+        )
+        return {
+            "document_id": external_document_id,
+            "revision_id": external_revision_id,
+            "revision_number": int(rev_row["revision_number"]),
+            "sha256": sha256,
+            "filename": str(rev_row["original_filename"] or f"{external_document_id}.bin"),
+            "content_type": str(
+                rev_row["original_content_type"] or "application/octet-stream"
+            ),
+            "size_bytes": size_bytes,
+            "path": blob_path,
         }
 
     async def expand_v4_passages(
@@ -1578,7 +1718,8 @@ class MemoryDAO:
                 "COALESCE(ri.external_id, r.revision_id) AS revision_id, "
                 "r.revision_number, r.status, r.supersedes_revision_id, "
                 "COALESCE(si.external_id, r.supersedes_revision_id) AS ext_supersedes_id, "
-                "r.created_at "
+                "r.created_at, r.original_sha256, r.original_filename, "
+                "r.original_content_type, r.original_size_bytes "
                 "FROM document_revisions r "
                 "LEFT JOIN v4_catalog_identities ri ON ri.tenant_id = r.tenant_id "
                 "AND ri.kind = 'revision' AND ri.physical_id = r.revision_id "
@@ -1597,6 +1738,7 @@ class MemoryDAO:
             error_by_rev: dict[str, str] = {}
             active_proj_revs: set[str] = set()
 
+            page_stats_by_rev: dict[str, tuple[int, int]] = {}
             if physical_rev_ids:
                 rev_marks = ",".join("?" for _ in physical_rev_ids)
                 async with db.execute(
@@ -1631,31 +1773,39 @@ class MemoryDAO:
                             str(row[2] or ""),
                         )
 
-                # Fill validity dates from mutation metadata for pending revisions
-                # that have not projected assertions yet.
-                missing_temporal = [
-                    rid for rid in physical_rev_ids if rid not in temporal_by_rev
-                ]
-                if missing_temporal:
-                    miss_marks = ",".join("?" for _ in missing_temporal)
-                    async with db.execute(
-                        "SELECT revision_id, MIN(metadata_json) "
-                        "FROM memory_mutations "
-                        "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
-                        f"AND revision_id IN ({miss_marks}) "
-                        "GROUP BY revision_id",
-                        (tenant_id, physical_dataset, physical_document, *missing_temporal),
-                    ) as cursor:
-                        for row in await cursor.fetchall():
-                            try:
-                                meta = json.loads(str(row[1] or "{}"))
-                            except (TypeError, ValueError):
-                                meta = {}
-                            if isinstance(meta, dict):
-                                temporal_by_rev[str(row[0])] = (
+                # Fill validity dates (for pending revisions without assertions) and
+                # PDF page counts from mutation metadata in one pass.
+                async with db.execute(
+                    "SELECT revision_id, MIN(metadata_json) "
+                    "FROM memory_mutations "
+                    "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                    f"AND revision_id IN ({rev_marks}) "
+                    "GROUP BY revision_id",
+                    (tenant_id, physical_dataset, physical_document, *physical_rev_ids),
+                ) as cursor:
+                    for row in await cursor.fetchall():
+                        rev_key = str(row[0])
+                        try:
+                            meta = json.loads(str(row[1] or "{}"))
+                        except (TypeError, ValueError):
+                            meta = {}
+                        if isinstance(meta, dict):
+                            if rev_key not in temporal_by_rev:
+                                temporal_by_rev[rev_key] = (
                                     str(meta.get("valid_from") or ""),
                                     str(meta.get("valid_to") or ""),
                                 )
+                            pc = meta.get("page_count")
+                            epc = meta.get("empty_page_count")
+                            if (
+                                isinstance(pc, int)
+                                and not isinstance(pc, bool)
+                                and pc >= 0
+                                and isinstance(epc, int)
+                                and not isinstance(epc, bool)
+                                and epc >= 0
+                            ):
+                                page_stats_by_rev[rev_key] = (pc, epc)
 
                 async with db.execute(
                     "SELECT m.revision_id, "
@@ -1716,26 +1866,51 @@ class MemoryDAO:
             else:
                 stage = "admitted"
 
-            revisions_out.append(
-                {
-                    "revision_id": str(rev["revision_id"]),
-                    "revision_number": int(rev["revision_number"]),
-                    "status": rev_status,
-                    "valid_from": vf,
-                    "valid_to": vt,
-                    "supersedes_revision_id": (
-                        str(rev["ext_supersedes_id"])
-                        if rev.get("supersedes_revision_id")
-                        else None
-                    ),
-                    "created_at": str(rev["created_at"]),
-                    "stage": stage,
-                    "total_chunks": total_chunks,
-                    "chunks_by_state": counts,
-                    "error": error_obj,
-                }
-            )
+            orig_sha = str(rev.get("original_sha256") or "").strip()
+            has_orig = bool(orig_sha) and rev_upper != "PURGED"
+            rev_entry: dict[str, Any] = {
+                "revision_id": str(rev["revision_id"]),
+                "revision_number": int(rev["revision_number"]),
+                "status": rev_status,
+                "valid_from": vf,
+                "valid_to": vt,
+                "supersedes_revision_id": (
+                    str(rev["ext_supersedes_id"])
+                    if rev.get("supersedes_revision_id")
+                    else None
+                ),
+                "created_at": str(rev["created_at"]),
+                "stage": stage,
+                "total_chunks": total_chunks,
+                "chunks_by_state": counts,
+                "error": error_obj,
+                "has_original": has_orig,
+            }
+            if has_orig:
+                rev_entry["original_sha256"] = orig_sha
+                if rev.get("original_filename"):
+                    rev_entry["original_filename"] = str(rev["original_filename"])
+                if rev.get("original_content_type"):
+                    rev_entry["original_content_type"] = str(
+                        rev["original_content_type"]
+                    )
+                if rev.get("original_size_bytes") is not None:
+                    rev_entry["original_size_bytes"] = int(rev["original_size_bytes"])
+            if phys_rev in page_stats_by_rev:
+                rev_entry["page_count"], rev_entry["empty_page_count"] = (
+                    page_stats_by_rev[phys_rev]
+                )
+            revisions_out.append(rev_entry)
 
+        active_rev = next(
+            (r for r in reversed(revisions_out) if str(r["status"]).upper() == "ACTIVE"),
+            None,
+        )
+        doc_has_original = (
+            bool(active_rev["has_original"])
+            if active_rev is not None
+            else any(bool(r["has_original"]) for r in revisions_out)
+        )
         return {
             "document_id": external_document_id,
             "tenant_id": tenant_id,
@@ -1744,6 +1919,7 @@ class MemoryDAO:
             "status": str(doc_row["status"]),
             "external_ref": doc_row["external_ref"],
             "created_at": str(doc_row["created_at"]),
+            "has_original": doc_has_original,
             "revisions": revisions_out,
         }
 
@@ -2146,17 +2322,44 @@ class MemoryDAO:
             )
             async with db.execute(
                 "SELECT di.external_id AS dataset_id, d.tenant_id, "
-                "wi.external_id AS workspace_id, d.name, d.status, d.created_at "
+                "wi.external_id AS workspace_id, d.name, d.status, d.created_at, "
+                "COALESCE(doc_stats.document_count, 0) AS document_count, "
+                "COALESCE(doc_stats.not_ready_count, 0) AS not_ready_count "
                 "FROM datasets d JOIN v4_catalog_identities di "
                 "ON di.tenant_id = d.tenant_id AND di.kind = 'dataset' "
                 "AND di.physical_id = d.dataset_id "
                 "JOIN v4_catalog_identities wi ON wi.tenant_id = d.tenant_id "
                 "AND wi.kind = 'workspace' AND wi.physical_id = d.workspace_id "
+                "LEFT JOIN ( "
+                "  SELECT doc.dataset_id, "
+                "  COUNT(*) AS document_count, "
+                "  SUM(CASE "
+                "    WHEN NOT EXISTS ( "
+                "      SELECT 1 FROM document_revisions r "
+                "      WHERE r.tenant_id = doc.tenant_id "
+                "        AND r.document_id = doc.document_id "
+                "        AND UPPER(r.status) = 'ACTIVE' "
+                "    ) OR EXISTS ( "
+                "      SELECT 1 FROM document_revisions r "
+                "      WHERE r.tenant_id = doc.tenant_id "
+                "        AND r.document_id = doc.document_id "
+                "        AND UPPER(r.status) = 'PENDING' "
+                "    ) THEN 1 ELSE 0 END) AS not_ready_count "
+                "  FROM documents doc "
+                "  WHERE doc.tenant_id = ? AND UPPER(doc.status) != 'PURGED' "
+                "  GROUP BY doc.dataset_id "
+                ") doc_stats ON doc_stats.dataset_id = d.dataset_id "
                 "WHERE d.tenant_id = ? AND d.workspace_id = ? "
                 "ORDER BY d.name, di.external_id",
-                (tenant_id, workspace_id),
+                (tenant_id, tenant_id, workspace_id),
             ) as cursor:
-                return [dict(row) for row in await cursor.fetchall()]
+                rows = []
+                for row in await cursor.fetchall():
+                    item = dict(row)
+                    item["document_count"] = int(item.get("document_count") or 0)
+                    item["not_ready_count"] = int(item.get("not_ready_count") or 0)
+                    rows.append(item)
+                return rows
 
     async def end_v4_session(self, session_id: str) -> bool:
         async with self._sql.transaction() as db:
@@ -2309,15 +2512,33 @@ class MemoryDAO:
                 "AND other.state = 'ACTIVE' AND other.document_id IS NOT ?)",
                 (dataset_id, document_id, document_id),
             )
+            async with db.execute(
+                "SELECT DISTINCT original_sha256 FROM document_revisions "
+                "WHERE document_id = ? AND original_sha256 IS NOT NULL "
+                "AND original_sha256 != ''",
+                (document_id,),
+            ) as cursor:
+                candidate_originals = [str(row[0]) for row in await cursor.fetchall()]
             await db.execute(
                 "UPDATE documents SET status = 'PURGED', title = '' WHERE document_id = ?",
                 (document_id,),
             )
             await db.execute(
                 "UPDATE document_revisions SET status = 'PURGED', "
-                "source_locations_json = NULL WHERE document_id = ?",
+                "source_locations_json = NULL, original_sha256 = NULL, "
+                "original_filename = NULL, original_content_type = NULL, "
+                "original_size_bytes = NULL WHERE document_id = ?",
                 (document_id,),
             )
+            unreferenced_originals: list[str] = []
+            for orig_sha in candidate_originals:
+                async with db.execute(
+                    "SELECT 1 FROM document_revisions "
+                    "WHERE original_sha256 = ? AND UPPER(status) != 'PURGED' LIMIT 1",
+                    (orig_sha,),
+                ) as cursor:
+                    if await cursor.fetchone() is None:
+                        unreferenced_originals.append(orig_sha)
             await db.execute(
                 "UPDATE v4_assertions SET status = 'RETRACTED', evidence_span = '', "
                 "predicate = '', literal_value = CASE WHEN literal_value IS NULL "
@@ -2350,6 +2571,16 @@ class MemoryDAO:
                         f"INSERT INTO main.{dataset_fts}({dataset_fts}) VALUES('rebuild')"
                     )
             await db.commit()
+
+        for orig_sha in unreferenced_originals:
+            try:
+                delete_original(self.storage_root, orig_sha)
+            except Exception as exc:
+                logger.warning(
+                    "ORIGINAL_BLOB_DELETE_FAILED | sha256=%s error=%s",
+                    orig_sha,
+                    type(exc).__name__,
+                )
 
         outcomes = []
         rollback_errors: list[Exception] = []
@@ -5477,7 +5708,11 @@ class MemoryDAO:
                 raise ValueError("unknown pipeline run")
             if run["state"] == "ROLLED_BACK":
                 await db.commit()
-                return {"pipeline_run_id": pipeline_run_id, "cleanup_count": 0}
+                return {
+                    "pipeline_run_id": pipeline_run_id,
+                    "cleanup_count": 0,
+                    "state": "ROLLED_BACK",
+                }
             async with db.execute(
                 "SELECT DISTINCT r.document_id, r.revision_id, r.status "
                 "FROM memory_mutations m "

@@ -12,14 +12,19 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from itertools import pairwise
-from typing import Annotated, Any, Callable, Literal
+from pathlib import Path
+from typing import Annotated, Any, BinaryIO, Callable, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -39,7 +44,8 @@ from mesa_api.document_files import (
     MAX_FILE_BYTES,
     DocumentFileError,
     DocumentTextTooLargeError,
-    extract_document_file,
+    extract_document_file_with_metadata,
+    sanitize_upload_filename,
 )
 from mesa_api.identifier_validation import PublicIdentifier, SourceIdentifier
 from mesa_memory.adapter.base import LLMNotConfiguredError, LLMResponseError
@@ -80,6 +86,12 @@ from mesa_storage.dao import (
 )
 from mesa_storage.document_locations import DocumentLocations, document_chunk_boundaries
 from mesa_storage.legal_identity import canonicalize_trusted_legal_identity
+from mesa_storage.originals import (
+    OriginalTooLargeError,
+    content_type_for_filename,
+    delete_original,
+    store_original_stream,
+)
 from mesa_storage.repositories.catalog import CatalogIdentityNotFoundError
 from mesa_storage.repositories.operations import (
     OperationActiveConflictError,
@@ -387,6 +399,12 @@ class V4DocumentIngestResponse(BaseModel):
     chunk_count: int
     mutation_ids: list[str]
     duplicate: bool
+    page_count: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    empty_page_count: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class V4SearchRequest(BaseModel):
@@ -498,8 +516,21 @@ class V4SearchResultItem(BaseModel):
     valid_to: str = ""
 
 
+class V4TextLocation(BaseModel):
+    """File coordinate covering a character sub-range of a document text response (D126)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    page: int | None = Field(default=None, ge=1)
+    sheet: str | None = None
+    row_start: int | None = Field(default=None, ge=1)
+    row_end: int | None = Field(default=None, ge=1)
+
+
 class V4DocumentTextResponse(BaseModel):
-    """Rebuilt text (or character slice) for one document revision (D96)."""
+    """Rebuilt text (or character slice) for one document revision (D96, D126)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -511,6 +542,7 @@ class V4DocumentTextResponse(BaseModel):
     start: int = Field(ge=0)
     end: int = Field(ge=0)
     text: str
+    locations: list[V4TextLocation] = Field(default_factory=list)
 
 
 class V4DocumentError(BaseModel):
@@ -538,6 +570,25 @@ class V4DocumentRevisionStatus(BaseModel):
     total_chunks: int = Field(ge=0)
     chunks_by_state: dict[str, int]
     error: V4DocumentError | None = None
+    has_original: bool = False
+    original_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_filename: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_content_type: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_size_bytes: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    page_count: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    empty_page_count: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class V4DocumentStatusResponse(BaseModel):
@@ -552,6 +603,7 @@ class V4DocumentStatusResponse(BaseModel):
     status: str
     external_ref: str | None = None
     created_at: str
+    has_original: bool = False
     revisions: list[V4DocumentRevisionStatus]
 
 
@@ -689,6 +741,48 @@ class V4DocumentSummaryResponse(BaseModel):
     model: str = ""
 
 
+class V4ContextRequest(BaseModel):
+    """Session-optional context bundle request (D122)."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    session_id: PublicIdentifier | None = None
+    tenant_id: PublicIdentifier | None = None
+    workspace_id: PublicIdentifier | None = None
+    agent_id: PublicIdentifier | None = None
+    dataset_ids: list[PublicIdentifier] | None = Field(
+        default=None, min_length=1, max_length=64
+    )
+    query: str = Field(default="", max_length=4096)
+    token_budget: int = Field(default=2048, ge=1)
+    jurisdiction: str | None = Field(default=None, max_length=256)
+    valid_at: datetime | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+    retrieval_mode: Literal["single", "adaptive"] = "single"
+    expand: Literal["none", "neighbors", "article"] = "none"
+
+    @field_validator("valid_at", "valid_from", "valid_to", mode="before")
+    @classmethod
+    def parse_iso8601_temporal(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _parse_iso8601_temporal(value)
+
+    @model_validator(mode="after")
+    def validate_scope_and_temporal(self) -> "V4ContextRequest":
+        if self.session_id is None:
+            if self.tenant_id is None or self.workspace_id is None:
+                raise ValueError(
+                    "tenant_id and workspace_id are required when session_id is omitted"
+                )
+            if self.dataset_ids is None:
+                raise ValueError("dataset_ids is required when session_id is omitted")
+        if self.valid_from and self.valid_to and self.valid_from > self.valid_to:
+            raise ValueError("valid_from must not be after valid_to")
+        return self
+
+
 class V4ContextResponse(BaseModel):
     """Context bundle response carrying validity metadata on source items (D88)."""
 
@@ -698,7 +792,7 @@ class V4ContextResponse(BaseModel):
     workspace_id: str
     dataset_ids: list[str]
     agent_id: str
-    session_id: str
+    session_id: str | None = None
     context: str
     canonical_memories: list[V4SearchResultItem]
     estimated_token_count: int
@@ -932,12 +1026,109 @@ async def _close_adapter(adapter: Any) -> None:
         close()
 
 
+def _extract_provider_retry_after(exc: Exception) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            seconds = float(text)
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return min(seconds, 3600.0)
+        except ValueError:
+            pass
+        try:
+            target = parsedate_to_datetime(text)
+            if target is not None:
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                delta = (target - datetime.now(timezone.utc)).total_seconds()
+                if math.isfinite(delta):
+                    return max(0.0, min(delta, 3600.0))
+        except (TypeError, ValueError):
+            pass
+    raw_ms = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
+    if isinstance(raw_ms, str) and raw_ms.strip():
+        try:
+            seconds = float(raw_ms.strip()) / 1000.0
+            if math.isfinite(seconds) and seconds >= 0.0:
+                return min(seconds, 3600.0)
+        except ValueError:
+            pass
+    return None
+
+
+def _classify_provider_error(exc: Exception) -> tuple[str, float | None]:
+    """Map an upstream LLM exception to a safe code and optional retry_after (D122)."""
+    type_name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    resp = getattr(exc, "response", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+    retry_after = _extract_provider_retry_after(exc)
+
+    hints: list[str] = []
+    exc_code = getattr(exc, "code", None)
+    if exc_code:
+        hints.append(str(exc_code).lower())
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        nested = body.get("error")
+        inner: dict[Any, Any] = nested if isinstance(nested, dict) else body
+        for key in ("code", "type", "message"):
+            val = inner.get(key)
+            if val:
+                hints.append(str(val).lower())
+    hint_blob = " ".join(hints)
+
+    if type_name in {"AuthenticationError", "PermissionDeniedError"} or status in {401, 403}:
+        return "provider_auth", None
+    if status == 402 or any(
+        token in hint_blob
+        for token in (
+            "insufficient_quota",
+            "quota",
+            "billing_hard_limit",
+            "credit_balance",
+        )
+    ):
+        return "provider_quota", None
+    if (
+        type_name == "RateLimitError"
+        or status in {429, 503, 529}
+        or any(
+            token in hint_blob
+            for token in (
+                "rate_limit",
+                "overloaded",
+                "too_many_requests",
+                "server_overloaded",
+            )
+        )
+    ):
+        return "provider_busy", retry_after
+    return "provider_unreachable", retry_after
+
+
+def _provider_http_exception(exc: Exception) -> HTTPException:
+    code, retry_after = _classify_provider_error(exc)
+    headers: dict[str, str] | None = None
+    if retry_after is not None:
+        delay = math.ceil(retry_after) if retry_after > 0 else 0
+        headers = {"Retry-After": str(delay)}
+    return HTTPException(status_code=503, detail=code, headers=headers)
+
+
 async def execute_v4_ask(
     *,
     request: Request,
     payload: V4AskRequest,
     dao: MemoryDAO,
     access_control: AccessControl,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Shared D103 ask pipeline used by POST /v4/ask and POST /v1/chat/completions."""
     tenant_id, _workspace_id, agent_id, datasets, _effective_session_id = (
@@ -1047,6 +1238,9 @@ async def execute_v4_ask(
             )
 
         degraded = list(certification_metadata.get("degraded_sources", []))
+        effective_max_tokens = (
+            int(config.answer_max_tokens) if max_tokens is None else int(max_tokens)
+        )
         try:
             return await answer_from_results(
                 question=payload.question,
@@ -1054,16 +1248,14 @@ async def execute_v4_ask(
                 adapter=adapter,
                 degraded_sources=degraded,
                 expanded_texts=expanded_texts,
+                max_tokens=effective_max_tokens,
             )
         except LLMResponseError as exc:
             raise HTTPException(
                 status_code=503, detail=f"LLM provider returned malformed response: {exc}"
             ) from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"LLM provider unavailable: {type(exc).__name__}",
-            ) from exc
+            raise _provider_http_exception(exc) from exc
     finally:
         await _close_adapter(adapter)
 
@@ -1133,11 +1325,7 @@ def create_v4_router(
     router = APIRouter(prefix="/v4", tags=["v4-full-cognitive"])
     # ponytail: serialize document uploads; use per-document locks if throughput requires it.
     document_admission_lock = asyncio.Lock()
-
-    def is_extraction_enabled() -> bool:
-        if get_extraction_enabled is not None:
-            return bool(get_extraction_enabled())
-        return True
+    _ = get_extraction_enabled
 
     @router.post("/catalog/workspaces", status_code=201)
     async def create_workspace(
@@ -1758,7 +1946,11 @@ def create_v4_router(
         except QueueRecordTooLargeError:
             raise HTTPException(status_code=413, detail="queue_record_too_large")
         except QueueOverCapacityError:
-            raise HTTPException(status_code=503, detail="queue_over_capacity")
+            raise HTTPException(
+                status_code=503,
+                detail="queue_over_capacity",
+                headers={"Retry-After": str(config.queue_retry_after_seconds)},
+            )
         except QueueUnavailableError:
             raise HTTPException(status_code=503, detail="queue_unavailable")
         if admission["outcome"] == "IN_PROGRESS":
@@ -1905,6 +2097,16 @@ def create_v4_router(
                 raise HTTPException(422, "A file is required.")
             if file.size is not None and file.size > MAX_FILE_BYTES:
                 raise HTTPException(413, "file exceeds 50 MB")
+            original_max_bytes = int(config.original_max_mb) * 1024 * 1024
+            if (
+                config.keep_originals
+                and file.size is not None
+                and file.size > original_max_bytes
+            ):
+                raise HTTPException(
+                    413,
+                    f"file exceeds original size limit ({config.original_max_mb} MB)",
+                )
             if fields.keys() - V4DocumentUploadFields.model_fields.keys():
                 raise HTTPException(422, "Unknown upload field.")
             try:
@@ -1935,8 +2137,8 @@ def create_v4_router(
             )
             await _require_mutation_admission(dao, require_projection_consumer=True)
             try:
-                content, locations = await asyncio.to_thread(
-                    extract_document_file, file.file, file.filename
+                content, locations, file_metadata = await asyncio.to_thread(
+                    extract_document_file_with_metadata, file.file, file.filename
                 )
             except DocumentTextTooLargeError as exc:
                 raise HTTPException(
@@ -1944,23 +2146,36 @@ def create_v4_router(
                 ) from exc
             except DocumentFileError as exc:
                 raise HTTPException(422, str(exc)) from exc
+            if file_metadata:
+                metadata = {**metadata, **file_metadata}
+            payload = await _validate_document_payload(
+                {
+                    **upload.model_dump(exclude={"metadata", "valid_from", "valid_to"}),
+                    "metadata": metadata,
+                    "content": content,
+                }
+            )
+            original_upload: tuple[BinaryIO, str, str, int] | None = None
+            if config.keep_originals:
+                safe_name = sanitize_upload_filename(file.filename)
+                original_upload = (
+                    file.file,
+                    safe_name,
+                    content_type_for_filename(safe_name),
+                    original_max_bytes,
+                )
+            return await _ingest_document(
+                request,
+                payload,
+                dao,
+                resolved_scope,
+                locations,
+                default_external_ref=payload.source_ref,
+                file_metadata=file_metadata,
+                original_upload=original_upload,
+            )
         finally:
             await form.close()
-        payload = await _validate_document_payload(
-            {
-                **upload.model_dump(exclude={"metadata", "valid_from", "valid_to"}),
-                "metadata": metadata,
-                "content": content,
-            }
-        )
-        return await _ingest_document(
-            request,
-            payload,
-            dao,
-            resolved_scope,
-            locations,
-            default_external_ref=payload.source_ref,
-        )
 
     async def _ingest_document(
         request: Request,
@@ -1970,6 +2185,8 @@ def create_v4_router(
         source_locations: DocumentLocations | None = None,
         *,
         default_external_ref: str | None = None,
+        file_metadata: dict[str, int] | None = None,
+        original_upload: tuple[BinaryIO, str, str, int] | None = None,
     ) -> dict:
         tenant_id, workspace_id, agent_id, _datasets, effective_session_id = resolved_scope
         await _require_mutation_admission(dao, require_projection_consumer=True)
@@ -2063,19 +2280,53 @@ def create_v4_router(
                             supersedes_id = None
                         else:
                             supersedes_id = active["revision_id"]
-                    revision = await dao.create_v4_revision(
-                        **scope,
-                        document_id=payload.document_id,
-                        revision_id=revision_id,
-                        revision_number=max(
-                            (r["revision_number"] for r in revisions), default=0
+                    stored_original = None
+                    orig_filename: str | None = None
+                    orig_content_type: str | None = None
+                    if original_upload is not None:
+                        orig_stream, orig_filename, orig_content_type, orig_max_bytes = (
+                            original_upload
                         )
-                        + 1,
-                        content_hash=content_hash,
-                        supersedes_revision_id=supersedes_id,
-                        chunking_plan=configured_plan,
-                        source_locations=source_locations,
-                    )
+                        try:
+                            stored_original = await asyncio.to_thread(
+                                store_original_stream,
+                                dao.storage_root,
+                                orig_stream,
+                                max_bytes=orig_max_bytes,
+                            )
+                        except OriginalTooLargeError as exc:
+                            raise HTTPException(
+                                413,
+                                f"file exceeds original size limit ({config.original_max_mb} MB)",
+                            ) from exc
+                    try:
+                        revision = await dao.create_v4_revision(
+                            **scope,
+                            document_id=payload.document_id,
+                            revision_id=revision_id,
+                            revision_number=max(
+                                (r["revision_number"] for r in revisions), default=0
+                            )
+                            + 1,
+                            content_hash=content_hash,
+                            supersedes_revision_id=supersedes_id,
+                            chunking_plan=configured_plan,
+                            source_locations=source_locations,
+                            original_sha256=(
+                                stored_original.sha256 if stored_original else None
+                            ),
+                            original_filename=orig_filename if stored_original else None,
+                            original_content_type=(
+                                orig_content_type if stored_original else None
+                            ),
+                            original_size_bytes=(
+                                stored_original.size_bytes if stored_original else None
+                            ),
+                        )
+                    except Exception:
+                        if stored_original is not None and not stored_original.deduplicated:
+                            delete_original(dao.storage_root, stored_original.sha256)
+                        raise
                 elif revision["status"] == "PENDING":
                     existing_pending_vf = str(revision.get("valid_from") or "")
                     if existing_pending_vf and existing_pending_vf != new_valid_from:
@@ -2095,7 +2346,7 @@ def create_v4_router(
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             if revision["status"] == "ACTIVE":
-                return {
+                active_resp: dict[str, Any] = {
                     "document_id": payload.document_id,
                     "revision_id": revision_id,
                     "revision_number": revision["revision_number"],
@@ -2103,6 +2354,9 @@ def create_v4_router(
                     "mutation_ids": [admitted[i] for i in sorted(admitted)],
                     "duplicate": True,
                 }
+                if file_metadata:
+                    active_resp.update(file_metadata)
+                return active_resp
             stored_plan = revision.get("chunking_plan")
             chunking_plan = stored_plan or configured_plan
             legal_plan = chunking_plan == "auto"
@@ -2261,7 +2515,7 @@ def create_v4_router(
                         # consumer makes room. Other errors keep their contract.
                         await asyncio.sleep(0.05)
                 admitted[ordinal] = response["mutation_id"]
-            return {
+            ingest_resp: dict[str, Any] = {
                 "document_id": payload.document_id,
                 "revision_id": revision_id,
                 "revision_number": revision["revision_number"],
@@ -2269,6 +2523,9 @@ def create_v4_router(
                 "mutation_ids": [admitted[i] for i in range(len(chunks))],
                 "duplicate": duplicate,
             }
+            if file_metadata:
+                ingest_resp.update(file_metadata)
+            return ingest_resp
 
     @router.get(
         "/documents/{document_id}",
@@ -2309,6 +2566,79 @@ def create_v4_router(
             )
         except CatalogIdentityNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get(
+        "/documents/{document_id}/original",
+        response_model=None,
+    )
+    async def get_document_original(
+        document_id: SourceIdentifier,
+        tenant_id: PublicIdentifier,
+        workspace_id: PublicIdentifier,
+        dataset_id: PublicIdentifier,
+        request: Request,
+        revision_id: SourceIdentifier | None = None,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> StreamingResponse:
+        """Stream the stored original uploaded file bytes for a revision (D127)."""
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            dataset_ids=[dataset_id],
+            required_role="READER",
+        )
+        try:
+            await dao.verify_v4_workspace_datasets(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_ids=[dataset_id],
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        try:
+            original = await dao.get_v4_document_original(
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                document_id=document_id,
+                revision_id=revision_id,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        blob_path: Path = original["path"]
+        filename = str(original["filename"])
+        ascii_fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", filename).strip() or "document"
+        disposition = (
+            f'attachment; filename="{ascii_fallback}"; '
+            f"filename*=UTF-8''{quote(filename, safe='')}"
+        )
+
+        def _iter_blob() -> Iterator[bytes]:
+            with blob_path.open("rb") as stream:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _iter_blob(),
+            media_type=str(original["content_type"]),
+            headers={
+                "Content-Length": str(int(original["size_bytes"])),
+                "Content-Disposition": disposition,
+                "X-Content-Type-Options": "nosniff",
+                "ETag": f'"{original["sha256"]}"',
+                "X-MESA-Original-SHA256": str(original["sha256"]),
+            },
+        )
 
     @router.get(
         "/documents/{document_id}/text",
@@ -2423,6 +2753,7 @@ def create_v4_router(
                     text=str(doc_text["text"]),
                     adapter=adapter,
                     context_token_budget=int(config.context_window_limit),
+                    max_output_tokens=int(config.answer_max_tokens),
                 )
             except DocumentTooLongToSummarizeError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2435,10 +2766,7 @@ def create_v4_router(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except Exception as exc:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"LLM provider unavailable: {type(exc).__name__}",
-                ) from exc
+                raise _provider_http_exception(exc) from exc
         finally:
             await _close_adapter(adapter)
 
@@ -2642,59 +2970,42 @@ def create_v4_router(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @router.get("/sessions/{session_id}/context", response_model=V4ContextResponse)
-    async def get_context(
-        session_id: PublicIdentifier,
-        request: Request,
-        query: str = "",
-        token_budget: int = 2048,
-        jurisdiction: str | None = None,
-        valid_at: datetime | None = None,
-        valid_from: datetime | None = None,
-        valid_to: datetime | None = None,
-        retrieval_mode: Literal["single", "adaptive"] = "single",
-        expand: Literal["none", "neighbors", "article"] = "none",
-        dao: MemoryDAO = Depends(get_dao),
-        access_control: AccessControl = Depends(get_access_control),
-    ) -> dict:
-        session = await _authorized_v4_session(
-            request, dao, access_control, session_id, level="READ"
-        )
-        if token_budget <= 0:
-            raise HTTPException(
-                status_code=422, detail="token_budget must be positive"
-            )
-        for value in (valid_at, valid_from, valid_to):
-            if value is not None and (
-                value.tzinfo is None or value.utcoffset() is None
-            ):
-                raise HTTPException(
-                    status_code=422,
-                    detail="temporal value must include a timezone offset (e.g. 'Z' or '+00:00')",
-                )
-        if valid_from and valid_to and valid_from > valid_to:
-            raise HTTPException(
-                status_code=422, detail="valid_from must not be after valid_to"
-            )
-        agent_id = str(session["agent_id"])
+    async def _build_v4_context(
+        *,
+        dao: MemoryDAO,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_ids: list[str],
+        agent_id: str,
+        session_id: str | None,
+        query: str,
+        token_budget: int,
+        jurisdiction: str | None,
+        valid_at: datetime | None,
+        valid_from: datetime | None,
+        valid_to: datetime | None,
+        retrieval_mode: Literal["single", "adaptive"],
+        expand: Literal["none", "neighbors", "article"],
+    ) -> dict[str, Any]:
         adaptive_retriever = None
+        planner_adapter = None
         if retrieval_mode == "adaptive":
             planner = None
-            if is_extraction_enabled():
-                try:
-                    planner = BoundedQueryPlanner(AdapterFactory.get_adapter())
-                except Exception as exc:
-                    logger.warning(
-                        "QUERY_PLANNER_COMPOSITION_UNAVAILABLE | exception_type=%s",
-                        type(exc).__name__,
-                    )
+            try:
+                planner_adapter = AdapterFactory.get_adapter()
+                planner = BoundedQueryPlanner(planner_adapter)
+            except Exception as exc:
+                logger.warning(
+                    "QUERY_PLANNER_COMPOSITION_UNAVAILABLE | exception_type=%s",
+                    type(exc).__name__,
+                )
             adaptive_retriever = BoundedAdaptiveQueryRetriever(dao, planner)
         builder = ContextBuilder(dao, adaptive_retriever=adaptive_retriever)
         try:
             ctx = await builder.build_context(
-                tenant_id=str(session["tenant_id"]),
+                tenant_id=tenant_id,
                 agent_id=agent_id,
-                dataset_ids=list(session.get("dataset_ids", [])),
+                dataset_ids=dataset_ids,
                 query=query,
                 session_id=session_id,
                 token_budget=token_budget,
@@ -2729,13 +3040,18 @@ def create_v4_router(
                 status_code=503,
                 detail="vector_backend_unavailable",
             )
-        mutations = await dao.list_session_mutation_summaries(
-            agent_id, session_id, limit=20
+        finally:
+            if planner_adapter is not None:
+                await _close_adapter(planner_adapter)
+        mutations = (
+            await dao.list_session_mutation_summaries(agent_id, session_id, limit=20)
+            if session_id
+            else []
         )
         return {
-            "tenant_id": session["tenant_id"],
-            "workspace_id": session["workspace_id"],
-            "dataset_ids": session["dataset_ids"],
+            "tenant_id": tenant_id,
+            "workspace_id": workspace_id,
+            "dataset_ids": dataset_ids,
             "agent_id": agent_id,
             "session_id": session_id,
             "context": ctx["formatted_context"],
@@ -2745,6 +3061,94 @@ def create_v4_router(
             "context_diagnostics": ctx["context_diagnostics"],
             "mutations": mutations,
         }
+
+    @router.post("/memory/context", response_model=V4ContextResponse)
+    async def get_memory_context(
+        request: Request,
+        payload: V4ContextRequest,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict[str, Any]:
+        tenant_id, workspace_id, agent_id, datasets, effective_session_id = (
+            await _resolve_v4_scope(
+                request,
+                dao,
+                access_control,
+                session_id=payload.session_id,
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                agent_id=payload.agent_id,
+                dataset_ids=payload.dataset_ids,
+                level="READ",
+            )
+        )
+        return await _build_v4_context(
+            dao=dao,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            dataset_ids=datasets,
+            agent_id=agent_id,
+            session_id=effective_session_id or None,
+            query=payload.query,
+            token_budget=payload.token_budget,
+            jurisdiction=payload.jurisdiction,
+            valid_at=payload.valid_at,
+            valid_from=payload.valid_from,
+            valid_to=payload.valid_to,
+            retrieval_mode=payload.retrieval_mode,
+            expand=payload.expand,
+        )
+
+    @router.get("/sessions/{session_id}/context", response_model=V4ContextResponse)
+    async def get_context(
+        session_id: PublicIdentifier,
+        request: Request,
+        query: str = "",
+        token_budget: int = 2048,
+        jurisdiction: str | None = None,
+        valid_at: datetime | None = None,
+        valid_from: datetime | None = None,
+        valid_to: datetime | None = None,
+        retrieval_mode: Literal["single", "adaptive"] = "single",
+        expand: Literal["none", "neighbors", "article"] = "none",
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        session = await _authorized_v4_session(
+            request, dao, access_control, session_id, level="READ"
+        )
+        if token_budget <= 0:
+            raise HTTPException(
+                status_code=422, detail="token_budget must be positive"
+            )
+        for value in (valid_at, valid_from, valid_to):
+            if value is not None and (
+                value.tzinfo is None or value.utcoffset() is None
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="temporal value must include a timezone offset (e.g. 'Z' or '+00:00')",
+                )
+        if valid_from and valid_to and valid_from > valid_to:
+            raise HTTPException(
+                status_code=422, detail="valid_from must not be after valid_to"
+            )
+        return await _build_v4_context(
+            dao=dao,
+            tenant_id=str(session["tenant_id"]),
+            workspace_id=str(session["workspace_id"]),
+            dataset_ids=list(session.get("dataset_ids", [])),
+            agent_id=str(session["agent_id"]),
+            session_id=session_id,
+            query=query,
+            token_budget=token_budget,
+            jurisdiction=jurisdiction,
+            valid_at=valid_at,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            retrieval_mode=retrieval_mode,
+            expand=expand,
+        )
 
     @router.post("/sessions/{session_id}/end")
     async def end_session(

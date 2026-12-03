@@ -75,6 +75,13 @@ REMOVED_IGNORED_MESA_ENV_VARS: tuple[str, ...] = (
     "MESA_GRAPH_ENABLED",
     "MESA_RRF_GRAPH_WEIGHT",
     "MESA_V4_GRAPH_TIMEOUT_SECONDS",
+    "MESA_TRANSPORT",
+    "MESA_GATEWAY_URL",
+    "MESA_HEARTBEAT_INTERVAL",
+    "MESA_MIN_SCORE",
+    "MESA_NAMESPACE",
+    "MESA_PROJECT_ID",
+    "MESA_SEARCH_MAX_LIMIT",
 )
 
 
@@ -541,6 +548,9 @@ class MesaConfig(BaseSettings):
     )
 
     context_window_limit: int = 8000
+    answer_max_tokens: int = Field(
+        1024, ge=256, le=8192, validation_alias="MESA_ANSWER_MAX_TOKENS"
+    )
     lancedb_memory_limit_bytes: int = _SAFE_MODE_RAM_BYTES
 
     # Dynamic limits: fraction of total RAM allocated to LanceDB (M1)
@@ -557,6 +567,10 @@ class MesaConfig(BaseSettings):
         "auto", validation_alias="MESA_CHUNKING"
     )
     legal_rules_enabled: bool = Field(True, validation_alias="MESA_LEGAL_RULES_ENABLED")
+    keep_originals: bool = Field(True, validation_alias="MESA_KEEP_ORIGINALS")
+    original_max_mb: int = Field(
+        100, ge=1, le=2048, validation_alias="MESA_ORIGINAL_MAX_MB"
+    )
 
     # Hybrid retrieval parameters (Module 9).  V4 fuses independent
     # vector/lexical rankings with Reciprocal Rank Fusion; do not add

@@ -17,6 +17,7 @@ from .client import (
     V4CitationSpan,
     V4ContextSource,
     V4DocumentSummaryResponse,
+    V4OriginalFile,
     V4SearchResult,
 )
 from .tools import (
@@ -40,6 +41,7 @@ __all__ = [
     "V4AskUsage",
     "V4AskResponse",
     "V4DocumentSummaryResponse",
+    "V4OriginalFile",
     "V4CitationSpan",
     "V4SearchResult",
     "V4ContextSource",

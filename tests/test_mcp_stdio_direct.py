@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import ElicitResult
 
 
 @pytest.fixture
@@ -47,7 +48,7 @@ def mesa_http():
 
         def do_DELETE(self):
             calls.append((self.path, None, self.headers.get("X-API-Key")))
-            self.reply({"status": "PURGED", "document_id": "doc-stdio"})
+            self.reply({"state": "PURGED", "document_id": "doc-stdio"})
 
         def reply(self, result):
             data = json.dumps(result).encode()
@@ -83,16 +84,23 @@ async def test_stdio_tools_need_no_local_control_plane(tmp_path, mesa_http, chec
             "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
             "MESA_BASE_URL": base_url,
             "MESA_API_KEY": "stdio-test-key",
-            "MESA_TRANSPORT": "stdio",
+            "MESA_MCP_PROFILE": "admin",
             "MESA_TENANT_ID": "tenant-stdio",
             "MESA_WORKSPACE_ID": "default",
             "MESA_DATASET_ID": "main",
             "MESA_ACTOR_ID": "agent-stdio",
         },
     )
+
+    async def confirm(_context, _params):
+        return ElicitResult(action="accept", content={"confirm": True})
+
     async with stdio_client(params) as (read, write):
         async with ClientSession(
-            read, write, read_timeout_seconds=timedelta(seconds=15)
+            read,
+            write,
+            read_timeout_seconds=timedelta(seconds=15),
+            elicitation_callback=confirm,
         ) as session:
             await session.initialize()
             remembered = await session.call_tool(
@@ -119,7 +127,7 @@ async def test_stdio_tools_need_no_local_control_plane(tmp_path, mesa_http, chec
         assert recalled.isError is False
         assert "stdio evidence" in recall["results"][0]["content"]
     elif check == "forget":
-        assert forget.get("status") == "PURGED", forget
+        assert forget.get("state") == "PURGED", forget
         assert forgotten.isError is False
     elif check == "invalid":
         assert error["error"]["code"] == "INVALID_ARGUMENT", error

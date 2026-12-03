@@ -230,14 +230,14 @@ PY
 
 ## Connect an MCP client
 
-Generate the configuration snippet for Codex in an owner-only file.
+Generate a read-only MCP configuration for Codex.
 
 ```bash
-(umask 077; mesa mcp config codex > "$MESA_HOME/mesa-mcp.toml")
+(umask 077; mesa mcp config codex --profile read > "$MESA_HOME/mesa-mcp.toml")
 ```
 
-Paste the snippet into your MCP configuration and keep the embedded MESA
-API key private. Recall works without an LLM. `mesa_ask` and
+Paste the snippet into your MCP configuration. The MCP server loads its scoped
+credential from the profile file in `MESA_HOME`. Recall works without an LLM. `mesa_ask` and
 `mesa_summarize` use the server's configured chat model. [MCP guide](../README_MCP.md)
 
 To finish the example, run `stop_mesa` in the same shell. The demo store and

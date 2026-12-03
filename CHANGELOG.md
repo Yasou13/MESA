@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-01
+
+[Release notes](docs/release-notes-0.11.0.md)
+
+### Added
+
+- Core retains uploaded originals by revision and deduplicates their bytes by
+  SHA-256. Readers can download them through the original-file endpoint.
+  Original storage is optional. Purge removes unshared blobs, and backup,
+  restore and rebuild preserve retained originals.
+- CSV upload supports headers and row coordinates. PDF uploads report total and
+  empty pages and explicitly reject files with no extracted text. Text ranges
+  return page, sheet and row locations. Dataset listings include document
+  and not-ready counts.
+- MCP tools list datasets and documents, inspect revisions, read cited text and
+  batches of passages, and check mutation status. Recall and context preserve
+  citations and location metadata.
+
+### Changed
+
+- MCP defaults to `read`, with explicit `write` and `admin` profiles. Each local
+  profile gets its own key. Generated client configurations carry no API key.
+  Purge and rollback require form elicitation by default
+  (`MESA_MCP_CONFIRM_DESTRUCTIVE=false` skips server elicitation). The HTTP
+  gateway validates Host and Origin, and the stdio bridge has been removed.
+- MCP tools publish structured result schemas and a JSON text fallback. Errors
+  surface validation detail, retry guidance and provider state. Model-backed
+  tools are discoverable when the server model is configured. Separate
+  timeouts apply to model-backed operations and other requests.
+- `MESA_ANSWER_MAX_TOKENS` sets the server's answer and summary budget, default
+  1024 and supported from 256 to 8192. The OpenAI-compatible chat route also
+  accepts a bounded request `max_tokens`.
+
+### Fixed
+
+- Sync and async SDK file uploads rewind before retrying. Queue saturation
+  returns a server-authored `Retry-After` header. Model-backed routes return safe
+  provider busy, quota, authentication and connection codes.
+- Core reads support reader credentials without creating catalog objects or
+  sessions. Adaptive context can use a configured model with extraction off.
+- MCP correction checks the target revision before writing and refuses to
+  replace a multi-chunk source with a single note.
+
 ## [0.10.0] - 2026-11-28
 
 [Release notes](docs/release-notes-0.10.0.md)
@@ -1041,6 +1084,7 @@ for missing run output or a signed-tag verification.
 - **Test Suite**: 159+ tests covering unit, integration, P0 hotfixes, and performance benchmarks.
 - **CI Pipeline**: GitHub Actions workflow with Black, Ruff, mypy, pytest + coverage, and Codecov upload.
 
+[0.11.0]: https://github.com/Yasou13/MESA/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Yasou13/MESA/compare/v0.9.5...v0.10.0
 [0.9.6]: https://github.com/Yasou13/MESA/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/Yasou13/MESA/compare/v0.9.4...v0.9.5

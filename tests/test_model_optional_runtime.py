@@ -821,9 +821,12 @@ async def test_backfill_keeps_identity_of_skipped_mutation_with_vectors(model_ru
 
 
 @pytest.mark.asyncio
-async def test_adaptive_retrieval_makes_no_llm_call_when_extraction_is_off(
+async def test_adaptive_retrieval_uses_configured_llm_even_when_extraction_is_off(
     model_runtime,
+    monkeypatch,
 ):
+    from mesa_memory.adapter.base import LLMNotConfiguredError
+
     async with model_runtime(MESA_EXTRACTION_ENABLED=False) as env:
         completions_before = env.provider.completions
         response = await env.client.get(
@@ -831,8 +834,21 @@ async def test_adaptive_retrieval_makes_no_llm_call_when_extraction_is_off(
             params={"query": "weak query", "retrieval_mode": "adaptive"},
         )
         assert response.status_code == 200, response.text
-        assert env.provider.completions == completions_before
-        diagnostics = response.json().get("context_diagnostics", {})
+        assert env.provider.completions == completions_before + 1
+
+        # Without a configured LLM, adaptive context falls back cleanly to single retrieval.
+        def _no_llm(*_a, **_k):
+            raise LLMNotConfiguredError("no LLM configured")
+
+        monkeypatch.setattr(server.AdapterFactory, "get_adapter", staticmethod(_no_llm))
+        completions_after = env.provider.completions
+        fallback = await env.client.get(
+            f"/v4/sessions/{env.session_id}/context",
+            params={"query": "weak query", "retrieval_mode": "adaptive"},
+        )
+        assert fallback.status_code == 200, fallback.text
+        assert env.provider.completions == completions_after
+        diagnostics = fallback.json().get("context_diagnostics", {})
         assert diagnostics.get("planner_status") == "planner_unavailable_fallback_single"
 
 

@@ -45,6 +45,6 @@ async def test_mcp_http_service_uses_configured_api_key_and_service_boundary(
     timeout = captured["timeout"]
     assert isinstance(timeout, httpx.Timeout)
     assert timeout.connect == 2.0
-    assert timeout.read == timeout.write == 8.0
+    assert timeout.read == timeout.write == 10.0
     assert timeout.pool == 2.0
     assert captured["max_retries"] == 0

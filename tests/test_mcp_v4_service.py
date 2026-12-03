@@ -147,18 +147,21 @@ async def test_session_cache_single_flights_and_replaces_a_rejected_session() ->
     class SessionClient:
         def __init__(self) -> None:
             self.start_calls = 0
-            self.search_sessions: list[str] = []
+            self.insert_sessions: list[str] = []
 
         async def start_session(self, **_kwargs):
             self.start_calls += 1
             await asyncio.sleep(0)
             return {"session_id": f"session-{self.start_calls}"}
 
-        async def search(self, *, session_id: str, **_kwargs):
-            self.search_sessions.append(session_id)
+        async def create_document(self, **kwargs):
+            return {"document_id": kwargs["document_id"]}
+
+        async def insert(self, *, session_id: str, **_kwargs):
+            self.insert_sessions.append(session_id)
             if session_id == "session-1":
                 raise MesaAPIError(409, "SESSION_INACTIVE", "Session is not active")
-            return {"results": []}
+            return {"mutation_id": "mutation-1"}
 
         async def aclose(self) -> None:
             return None
@@ -181,17 +184,15 @@ async def test_session_cache_single_flights_and_replaces_a_rejected_session() ->
     assert sessions == ["session-1"] * 8
     assert client.start_calls == 1
 
-    assert (
-        await service.v4_recall(
-            tenant_id="tenant",
-            workspace_id="workspace",
-            dataset_id="dataset",
-            actor_id="agent",
-            query="replace stale session",
-        )
-        == []
+    result = await service.v4_remember(
+        tenant_id="tenant",
+        workspace_id="workspace",
+        dataset_id="dataset",
+        actor_id="agent",
+        content="replace stale session",
     )
-    assert client.search_sessions == ["session-1", "session-2"]
+    assert result["mutation_id"] == "mutation-1"
+    assert client.insert_sessions == ["session-1", "session-2"]
 
 
 @pytest.mark.asyncio
@@ -265,7 +266,7 @@ async def test_unrelated_session_409_is_not_treated_as_cache_recovery():
     with pytest.raises(Exception) as raised:
         await service.v4_recall(query="x")
     assert getattr(raised.value, "code", None) == "REVISION_HEAD_CONFLICT"
-    assert client.start_calls == 1
+    assert client.start_calls == 0
 
 
 @pytest.mark.asyncio
@@ -282,9 +283,10 @@ async def test_v4_context_and_improve_preserve_canonical_v4_arguments() -> None:
             self.context_calls.append(kwargs)
             return {"canonical_memory": ["current policy"]}
 
-        async def list_revisions(self, **kwargs):
+        async def get_document(self, **kwargs):
             self.revision_calls.append(kwargs)
             return {
+                "title": "Current policy",
                 "revisions": [
                     {
                         "revision_id": "rev-old",
@@ -295,6 +297,7 @@ async def test_v4_context_and_improve_preserve_canonical_v4_arguments() -> None:
                         "revision_id": "rev-current",
                         "revision_number": 2,
                         "status": "ACTIVE",
+                        "total_chunks": 1,
                     },
                 ]
             }
@@ -329,7 +332,10 @@ async def test_v4_context_and_improve_preserve_canonical_v4_arguments() -> None:
     assert context == {"canonical_memory": ["current policy"]}
     assert client.context_calls == [
         {
-            "session_id": "session-1",
+            "tenant_id": "tenant",
+            "workspace_id": "workspace",
+            "agent_id": "agent",
+            "dataset_ids": ["dataset"],
             "query": "current policy",
             "token_budget": 321,
             "jurisdiction": "TR",

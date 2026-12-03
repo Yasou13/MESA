@@ -17,7 +17,12 @@ from fastapi.responses import JSONResponse
 from mesa_storage.schemas import initialize_schema
 from mesa_storage.sqlite_engine import AsyncEngine
 
-from ..configuration import MCPSettings
+from ..configuration import (
+    CONFIRM_TOOLS,
+    MCPSettings,
+    tool_in_profile,
+    warn_removed_mcp_env_vars,
+)
 from ..errors import MCPError
 from ..v4_service import MesaHttpV4Service
 from ..workspace import workspace_fingerprint
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 def create_gateway_app(settings: MCPSettings | None = None) -> FastAPI:
     settings = settings or MCPSettings()
+    warn_removed_mcp_env_vars()
     if not settings.gateway_encryption_key:
         raise ValueError("MESA_GATEWAY_ENCRYPTION_KEY is required")
     engine = AsyncEngine(str(settings.gateway_control_db))
@@ -43,7 +49,7 @@ def create_gateway_app(settings: MCPSettings | None = None) -> FastAPI:
         encryption_key=settings.gateway_encryption_key,
     )
     auth = GatewayAuth(credential_repo=middleware.credential_repo)
-    codex_transport = CodexStreamableTransport(operations, auth)
+    codex_transport = CodexStreamableTransport(operations, auth, settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -89,9 +95,18 @@ def create_gateway_app(settings: MCPSettings | None = None) -> FastAPI:
     async def call_tool(request: Request) -> dict[str, Any]:
         payload = await request.json()
         try:
+            principal = await bridge_principal(request)
+            name = str(payload.get("name", ""))
+            if not tool_in_profile(name, settings.profile):
+                raise MCPError("NOT_FOUND", "Tool is unavailable in this MCP profile.")
+            if settings.confirm_destructive and name in CONFIRM_TOOLS:
+                raise MCPError(
+                    "CONFIRMATION_UNAVAILABLE",
+                    "Use the MCP transport at /mcp with a client that supports form elicitation.",
+                )
             result = await operations.call_tool_for_principal(
-                principal=await bridge_principal(request),
-                tool_name=str(payload.get("name", "")),
+                principal=principal,
+                tool_name=name,
                 arguments=payload.get("arguments") or {},
             )
         except MCPError as exc:

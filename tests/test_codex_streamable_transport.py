@@ -3,6 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from mesa_mcp.configuration import MCPSettings
 from mesa_mcp.gateway.auth import GatewayPrincipal
 from mesa_mcp.gateway.codex_transport import CodexStreamableTransport
 
@@ -27,7 +28,7 @@ async def test_streamable_http_authenticates_initialize_and_lists_only_codex_too
     async with transport.run():
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=transport),
-            base_url="http://test",
+            base_url="http://localhost",
             headers={**headers, "Authorization": "Bearer ok"},
         ) as client:
             initial = await client.post(
@@ -85,10 +86,32 @@ async def test_streamable_http_rejects_missing_or_invalid_bearer_token():
     transport = CodexStreamableTransport(_Operations(), _Auth())
     async with transport.run():
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=transport), base_url="http://test"
+            transport=httpx.ASGITransport(app=transport), base_url="http://localhost"
         ) as client:
             response = await client.post(
                 "/",
                 json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             )
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ({"Host": "unlisted.example"}, 421),
+        ({"Origin": "https://unlisted.example"}, 403),
+    ],
+)
+async def test_streamable_http_rejects_unlisted_hosts_and_origins(headers, status):
+    transport = CodexStreamableTransport(_Operations(), _Auth(), MCPSettings())
+    async with transport.run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=transport), base_url="http://localhost"
+        ) as client:
+            response = await client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer ok", **headers},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+    assert response.status_code == status

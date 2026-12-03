@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MESA API",
-    "version": "0.10.0"
+    "version": "0.11.0"
   },
   "paths": {
     "/v4/catalog/workspaces": {
@@ -1309,6 +1309,105 @@
         }
       }
     },
+    "/v4/documents/{document_id}/original": {
+      "get": {
+        "tags": [
+          "v4-full-cognitive"
+        ],
+        "summary": "Get Document Original",
+        "description": "Stream the stored original uploaded file bytes for a revision (D127).",
+        "operationId": "get_document_original_v4_documents__document_id__original_get",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "document_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "title": "Document Id"
+            }
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "name": "workspace_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Workspace Id"
+            }
+          },
+          {
+            "name": "dataset_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Dataset Id"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Revision Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v4/documents/{document_id}/text": {
       "get": {
         "tags": [
@@ -1741,6 +1840,52 @@
             }
           }
         }
+      }
+    },
+    "/v4/memory/context": {
+      "post": {
+        "tags": [
+          "v4-full-cognitive"
+        ],
+        "summary": "Get Memory Context",
+        "operationId": "get_memory_context_v4_memory_context_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/V4ContextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V4ContextResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
       }
     },
     "/v4/sessions/{session_id}/context": {
@@ -3032,6 +3177,19 @@
             "title": "Limit",
             "default": 8
           },
+          "max_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 8192.0,
+                "minimum": 256.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Tokens"
+          },
           "expand": {
             "type": "string",
             "enum": [
@@ -3668,6 +3826,162 @@
         "title": "V4CitationSpan",
         "description": "Character offsets of a chunk inside its revision's full text (D95)."
       },
+      "V4ContextRequest": {
+        "properties": {
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Id"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "dataset_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "minLength": 1
+                },
+                "type": "array",
+                "maxItems": 64,
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Ids"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 4096,
+            "title": "Query",
+            "default": ""
+          },
+          "token_budget": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Token Budget",
+            "default": 2048
+          },
+          "jurisdiction": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jurisdiction"
+          },
+          "valid_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid At"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          },
+          "retrieval_mode": {
+            "type": "string",
+            "enum": [
+              "single",
+              "adaptive"
+            ],
+            "title": "Retrieval Mode",
+            "default": "single"
+          },
+          "expand": {
+            "type": "string",
+            "enum": [
+              "none",
+              "neighbors",
+              "article"
+            ],
+            "title": "Expand",
+            "default": "none"
+          }
+        },
+        "type": "object",
+        "title": "V4ContextRequest",
+        "description": "Session-optional context bundle request (D122)."
+      },
       "V4ContextResponse": {
         "properties": {
           "tenant_id": {
@@ -3690,7 +4004,14 @@
             "title": "Agent Id"
           },
           "session_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Session Id"
           },
           "context": {
@@ -3733,7 +4054,6 @@
           "workspace_id",
           "dataset_ids",
           "agent_id",
-          "session_id",
           "context",
           "canonical_memories",
           "estimated_token_count",
@@ -3955,6 +4275,30 @@
           "duplicate": {
             "type": "boolean",
             "title": "Duplicate"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "empty_page_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Empty Page Count"
           }
         },
         "type": "object",
@@ -4095,6 +4439,80 @@
                 "type": "null"
               }
             ]
+          },
+          "has_original": {
+            "type": "boolean",
+            "title": "Has Original",
+            "default": false
+          },
+          "original_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Sha256"
+          },
+          "original_filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Filename"
+          },
+          "original_content_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Content Type"
+          },
+          "original_size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Size Bytes"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "empty_page_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Empty Page Count"
           }
         },
         "type": "object",
@@ -4146,6 +4564,11 @@
           "created_at": {
             "type": "string",
             "title": "Created At"
+          },
+          "has_original": {
+            "type": "boolean",
+            "title": "Has Original",
+            "default": false
           },
           "revisions": {
             "items": {
@@ -4308,6 +4731,13 @@
           "text": {
             "type": "string",
             "title": "Text"
+          },
+          "locations": {
+            "items": {
+              "$ref": "#/components/schemas/V4TextLocation"
+            },
+            "type": "array",
+            "title": "Locations"
           }
         },
         "type": "object",
@@ -4322,7 +4752,7 @@
           "text"
         ],
         "title": "V4DocumentTextResponse",
-        "description": "Rebuilt text (or character slice) for one document revision (D96)."
+        "description": "Rebuilt text (or character slice) for one document revision (D96, D126)."
       },
       "V4LegalIdentityRequest": {
         "properties": {
@@ -5342,6 +5772,74 @@
           "source_ref"
         ],
         "title": "V4SourceChunkRequest"
+      },
+      "V4TextLocation": {
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "End"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "sheet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sheet"
+          },
+          "row_start": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row Start"
+          },
+          "row_end": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row End"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "V4TextLocation",
+        "description": "File coordinate covering a character sub-range of a document text response (D126)."
       },
       "V4ValidationCapability": {
         "properties": {

@@ -7,7 +7,7 @@
 
 MESA stores source documents and finds passages an application is authorized to read. Every search hit links to its document, revision and location. Ingestion and BM25 search work without models. Add an embedding model for semantic search or a chat model for answers with citations and document summaries.
 
-Package version: **0.10.0**. V4 is the current API. Production qualification remains at the release candidate stage: **NO-GO** until the [release gates](https://github.com/Yasou13/MESA/blob/main/docs/release.md) pass.
+Package version: **0.11.0**. V4 is the current API. Production qualification remains at the release candidate stage: **NO-GO** until the [release gates](https://github.com/Yasou13/MESA/blob/main/docs/release.md) pass.
 
 ## Installation
 
@@ -63,9 +63,9 @@ tools for applications that handle their own model calls.
 
 ## Connect MCP clients
 
-Run `mesa mcp config codex` or select a supported client to print its
-configuration. MCP supports agent memory insert and recall, plus model-backed
-`mesa_ask` and `mesa_summarize`.
+Run `mesa mcp config codex --profile read` or select another supported client.
+The generated configuration loads a scoped local credential. Search sources and
+open cited ranges with `read`, or opt into writes with `--profile write`.
 [MCP guide](README_MCP.md)
 
 Canonical V4 fact extraction is owned by `FactExtractionService` and can be

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from mesa_storage.originals import verify_original_blob
 from mesa_storage.writer_lock import StorageWriterLock, StorageWriterLockError
 
 MANIFEST_NAME = "mesa-backup-manifest.json"
@@ -328,6 +329,43 @@ def _reconcile_v4_purged_documents(connection: sqlite3.Connection) -> dict[str, 
     return {"purged_documents": len(purged_docs), "verified_documents": verified}
 
 
+def _reconcile_v4_originals(
+    snapshot: Path, connection: sqlite3.Connection
+) -> dict[str, int]:
+    """Verify every referenced original blob exists and matches its SHA-256 (D127)."""
+    if not _table_exists(connection, "document_revisions"):
+        return {"originals_verified": 0}
+    columns = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(document_revisions)").fetchall()
+    }
+    if "original_sha256" not in columns:
+        return {"originals_verified": 0}
+    purged_retained = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM document_revisions "
+            "WHERE UPPER(status) = 'PURGED' AND original_sha256 IS NOT NULL "
+            "AND original_sha256 != ''"
+        ).fetchone()[0]
+    )
+    if purged_retained > 0:
+        raise RecoveryError(
+            "purged document revision retains original file reference after restore"
+        )
+    referenced = [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT DISTINCT original_sha256 FROM document_revisions "
+            "WHERE UPPER(status) != 'PURGED' AND original_sha256 IS NOT NULL "
+            "AND original_sha256 != ''"
+        ).fetchall()
+    ]
+    for sha256 in referenced:
+        if not verify_original_blob(snapshot, sha256):
+            raise RecoveryError(f"referenced original blob is missing or corrupt: {sha256}")
+    return {"originals_verified": len(referenced)}
+
+
 def validate_snapshot(snapshot: Path) -> dict[str, Any]:
     snapshot = snapshot.resolve(strict=True)
     manifest = _load_manifest(snapshot)
@@ -347,6 +385,7 @@ def validate_snapshot(snapshot: Path) -> dict[str, Any]:
                 "integrity_check": "ok",
                 "alembic_version": _alembic_version(database),
                 "purge": _reconcile_v4_purged_documents(connection),
+                "originals": _reconcile_v4_originals(snapshot, connection),
                 "projection_states": _state_counts(connection, "projection_outbox"),
                 "cleanup_states": _state_counts(
                     connection, "artifact_cleanup_outbox"

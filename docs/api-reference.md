@@ -2,7 +2,7 @@
 
 V4 provides tenant- and dataset-scoped routes for document ingestion, search
 and agent memory. The optional chat adapter serves grounded answers and
-summaries. Package version 0.10.0 is subject to the release gates.
+summaries. Package version 0.11.0 is subject to the release gates.
 
 Versioned memory, health ve metrics çağrıları `X-API-Key` ister. `/health/init`, OpenAPI, Swagger ve Redoc public yüzeylerdir; ağ/reverse-proxy politikası gerekir. V4 anahtarı
 `mesa-v4-admin issue-key` ile üretilir; yalnız saltlı scrypt özeti saklanır.
@@ -59,7 +59,7 @@ olur. Offline işletim prosedürü
 | `POST` | `/v4/catalog/workspaces` | Tenant `OWNER` | Tenant/workspace oluşturur |
 | `GET` | `/v4/catalog/workspaces` | Görünür kapsamda `READER` | Workspace listeler |
 | `POST` | `/v4/catalog/datasets` | Dataset/workspace `OWNER` | Dataset oluşturur |
-| `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler |
+| `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler (`document_count` ve `not_ready_count` dahil) |
 | `POST` | `/v4/catalog/documents` | Dataset `WRITER` | Document oluşturur |
 | `GET` | `/v4/catalog/documents` | Dataset `READER` | Document listeler |
 | `POST` | `/v4/catalog/revisions` | Dataset `WRITER` | Immutable revision oluşturur |
@@ -81,6 +81,7 @@ aliases. Revision/chunk identity, finalization and the distinction between
 | `POST` | `/v4/sessions/start` | Sunucu üretimli, dataset kapsamı değişmez session başlatır |
 | `POST` | `/v4/memory/insert` | Exact source’u kabul edip mutation ve pipeline run oluşturur |
 | `POST` | `/v4/memory/search` | Ranks authorized passages with BM25 and configured vector or assertion lanes |
+| `POST` | `/v4/memory/context` | Builds session-optional wrapped context with `READER` + `SESSION_CREATE` access |
 | `GET` | `/v4/mutations/{mutation_id}` | State, pipeline, artifact ve projection durumunu verir |
 | `POST` | `/v4/mutations/{mutation_id}/replay` | Yetkili DLQ/retry işini yeniden kuyruğa alır |
 | `POST` | `/v4/mutations/{mutation_id}/rollback` | Kaynak sahipli rollback başlatır |
@@ -106,17 +107,25 @@ through the bounded legal aliases. Caller metadata cannot supply trusted
 Search responses include `degraded_sources`: `vector` when embedding is off or any in-scope committed record has an incomplete VECTOR lane; otherwise `[]`.
 
 Search and context accept `jurisdiction`, `valid_at`, `valid_from` and
-`valid_to`. Context uses query parameters and defaults to `token_budget=2048`,
-`retrieval_mode=single` and `expand=none`. The context route uses the adaptive
-planner when extraction is enabled and retrieval needs reformulation.
+`valid_to`. Context defaults to `token_budget=2048`, `retrieval_mode=single` and
+`expand=none`; use `GET /v4/sessions/{session_id}/context` with an active session
+or `POST /v4/memory/context` with explicit `tenant_id`, `workspace_id` and
+`dataset_ids` (`READER` + `SESSION_CREATE`, no `WRITER` required). Adaptive
+retrieval runs the query planner whenever a chat LLM is configured, falling back
+to single retrieval when no LLM is configured.
 [Retrieval and context packing](retrieval-and-graph.md)
 
 ## LLM answers and summaries
 
 Ingestion, search and context work with the chat model unset. Authorized calls
 to ask, summarize or chat return HTTP `409` with `detail: "no LLM configured"`
-when the server has no chat model. Run `mesa setup` or configure the server's
-OpenAI-compatible adapter to enable these routes. [Configuration](configuration.md#local-model-setup)
+when the server has no chat model. Upstream provider errors on ask and summary
+return HTTP `503` with a safe machine-readable code (`provider_busy`,
+`provider_quota`, `provider_auth`, or `provider_unreachable`) and optional
+`Retry-After` / `retry_after` without exposing upstream response bodies or keys.
+Output length defaults to `MESA_ANSWER_MAX_TOKENS` (`1024`, bounded `256`–`8192`).
+Run `mesa setup` or configure the server's OpenAI-compatible adapter to enable
+these routes. [Configuration](configuration.md#local-model-setup)
 
 ### Ask with citations
 
@@ -173,7 +182,8 @@ Send `POST /v1/chat/completions` with the MESA API key as a Bearer token or
 in `X-API-Key`. Set `model` to `mesa` for the server's default scope or
 `mesa:<tenant>/<workspace>/<dataset>` for one named dataset. MESA answers the
 last user message that contains text through the same authorized ask path.
-Optional MESA fields are `document_ids`, `valid_at`, `limit`, `expand` and
+Optional MESA fields are `document_ids`, `valid_at`, `limit`, `max_tokens`
+(bounded `256`–`8192`, defaulting to `MESA_ANSWER_MAX_TOKENS`), `expand` and
 `retrieval_mode`.
 
 The response includes an assistant message with a numbered source list,
@@ -434,19 +444,37 @@ individual form fields. Sessionless uploads require dataset `WRITER` access and
 `SESSION_CREATE` for the `agent_id`.
 The response is the same HTTP 202 admission receipt as for text documents.
 
-Supported extensions are `.pdf`, `.docx`, `.udf`, `.xlsx`, `.txt`, and
-`.md`. PDF uses the existing text layer. DOCX preserves paragraph and table
-order. XLSX uses the first populated row of each sheet as headers and
-renders subsequent cells as `Header: value` lines using stored cell values.
-TXT and Markdown use UTF-8. The file limit is 50 MB and the extracted text
-limit is 5,000,000 UTF-8 bytes. Exceeding either limit returns HTTP 413.
-Unsupported, encrypted, malformed, and textless files return HTTP 422.
+Supported extensions are `.pdf`, `.docx`, `.udf`, `.xlsx`, `.csv`, `.txt`, and
+`.md`. PDF uses the existing text layer and records `page_count` and
+`empty_page_count`. DOCX preserves paragraph and table order. XLSX and CSV use
+the first populated row as headers and render subsequent cells as `Header: value`
+lines with 1-based row locations. TXT, CSV, and Markdown use UTF-8. The file
+limit is 50 MB and the extracted text limit is 5,000,000 UTF-8 bytes. When
+`MESA_KEEP_ORIGINALS=true` (the default), Core stores each uploaded file's
+original bytes content-addressed by SHA-256 under the storage root (up to
+`MESA_ORIGINAL_MAX_MB`, default `100` MB). Exceeding any size limit returns
+HTTP 413. Unsupported, encrypted, malformed, and textless files return HTTP 422.
+
+### Document original file: `GET /v4/documents/{document_id}/original`
+
+Streams the retained original uploaded bytes for a revision (default: `ACTIVE`,
+or specify `revision_id`) with its stored `Content-Type`, attachment
+`Content-Disposition`, `X-Content-Type-Options: nosniff`, `ETag`, and
+`X-MESA-Original-SHA256`. Pass query parameters `tenant_id`, `workspace_id`,
+`dataset_id`, and optional `revision_id`. Requires dataset `READER` role.
+Text-only ingests and uploads made with `MESA_KEEP_ORIGINALS=false` have no
+original and return HTTP 404. Purged documents return HTTP 409, and purging a
+document removes its original blob from disk once no other revision references
+the same SHA-256. Original blobs are included in offline backups, restores, and
+projection rebuilds.
 
 ### Document status: `GET /v4/documents/{document_id}`
 
 Returns document metadata (`document_id`, `tenant_id`, `dataset_id`, `title`,
-`status`, `created_at`) and every revision with its `status`, validity dates
-(`valid_from`, `valid_to`), chunk counts by state (`total_chunks`,
+`status`, `has_original`, `created_at`) and every revision with its `status`,
+validity dates (`valid_from`, `valid_to`), `has_original` (plus optional
+`original_filename`, `original_content_type`, `original_size_bytes`, and
+`original_sha256` when retained), chunk counts by state (`total_chunks`,
 `chunks_by_state`), high-level `stage` (one of `admitted`, `processing`,
 `indexed`, `active`, `failed`, `superseded`), and, when failed,
 `error: {"code": ..., "message": ...}` carrying a plain-English message mapped
@@ -458,7 +486,10 @@ parameters `tenant_id`, `workspace_id`, and `dataset_id`. Requires dataset
 ### Document text: `GET /v4/documents/{document_id}/text`
 
 Returns a revision's full text (default: `ACTIVE`) or a character slice
-(`start` / `end`), rebuilt from `source_chunks` in ordinal order. Pass query
+(`start` / `end`), rebuilt from `source_chunks` in ordinal order, together with
+`locations`: a list of `{start, end, page, sheet, row_start, row_end}` entries
+covering the returned character range for PDF, XLSX, and CSV uploads (empty
+list when the revision has no file coordinates). Pass query
 parameters `tenant_id`, `workspace_id`, `dataset_id`, optional `revision_id`
 (including historical `SUPERSEDED` revisions), and optional `start` / `end`
 non-negative character offsets (`start <= end`). Requires dataset `READER`
@@ -471,8 +502,8 @@ Each search result and context source item carries stable citation fields:
 `span` (`{"start": int, "end": int}` character offsets inside the revision's
 full text so `text[span.start:span.end]` reproduces the passage). Chunks
 written through `/v4/memory/insert` carry `span` `0..len(chunk)`. PDF citations
-include a 1-based `page` number. XLSX citations include `sheet` and the
-inclusive 1-based `row_start` and `row_end` from the original workbook.
+include a 1-based `page` number. XLSX and CSV citations include `sheet` and the
+inclusive 1-based `row_start` and `row_end` from the original file.
 
 ### Versioned documents
 
@@ -653,20 +684,20 @@ sunmaz; kaldırılmış dashboard ve showcase uygulamalarını başlatmak gerekm
 
 ### Gateway ve onay yaşam döngüsü
 
-Codex doğrudan HTTP MCP gateway'e; Antigravity binding-scoped stdio bridge ile
-bağlanır. Gateway policy, credential, approval ve durable operation state'ini
-saklar. Varsayılan write onayı işlem ID'siyle pending döner; uzun stdio çağrısını
-açık tutmaz. `mesa operations approve/reject` yalnız geçerli pending operation,
-aktif client/binding ve ADMIN principal için karar kaydeder. Gateway normal
-consumer'ı onaylanmış işi yürütür. Aynı idempotency key aynı operation'ı döndürür.
+Gateway, bağlantıya bağlı kimlik bilgileriyle `/mcp` üzerinden Streamable
+HTTP sunar. `MESA_MCP_PROFILE` araç listesini ve kabul edilen çağrıları
+belirler. HTTP Host ve Origin denetiminden geçen bağlantılarda Core izinleri
+ve gateway politikası uygulanır.
 
-CLI, public operation ID kullanır. Control API'nin
-`POST /control/mcp/approvals/{approval_id}/decide` yolu ise approval ID kullanır;
-bu iki kimlik birbirinin yerine geçmez. Legacy middleware yalnız approval ID
-döndürdüğünde karar control API üzerinden verilir.
+Onay bekleyen yazma işlemi, bir `operation_id` ile döner. Etkin bir client
+ve binding için `mesa operations approve` veya `mesa operations reject`
+komutu, ADMIN rolüne sahip operatörün kararını kaydeder. Gateway onaylanan
+işi yürütür. Aynı idempotency key, aynı işlemi döndürür. MCP araçları onay
+kararı veremez.
 
-Credential install, doctor, rotate, disable/uninstall, protected XDG files ve
-operator CLI örnekleri [MCP rehberindedir](../README_MCP.md).
+Control API'nin `POST /control/mcp/approvals/{approval_id}/decide` yolu
+`approval_id`, operatör CLI'si `operation_id` kullanır.
+[Profiller ve bağlantı örnekleri](../README_MCP.md)
 
 ### Kanıt sınırı
 

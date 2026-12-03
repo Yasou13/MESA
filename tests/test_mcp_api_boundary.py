@@ -42,9 +42,15 @@ def test_mcp_default_base_url_has_no_version_suffix() -> None:
     assert MESA_BASE_URL == "http://localhost:8000"
 
 
-def test_mcp_exposes_only_the_v1_tool_set() -> None:
+def test_mcp_declares_the_profile_tool_set() -> None:
     assert {tool.name for tool in _tools()} == {
         "mesa_health",
+        "mesa_list_datasets",
+        "mesa_list_documents",
+        "mesa_get_document",
+        "mesa_read_text",
+        "mesa_read_passages",
+        "mesa_get_mutation_status",
         "mesa_get_context",
         "mesa_remember",
         "mesa_recall",
@@ -52,6 +58,9 @@ def test_mcp_exposes_only_the_v1_tool_set() -> None:
         "mesa_summarize",
         "mesa_improve",
         "mesa_forget",
+        "mesa_rollback",
+        "mesa_replay",
+        "mesa_create_dataset",
     }
     assert all("rebuild" not in tool.name for tool in _tools())
 
@@ -88,7 +97,7 @@ async def test_mcp_health_exposes_truthful_v4_capability_without_rebuild_tool(
 
     from mesa_mcp import __version__
 
-    assert health["server_version"] == __version__ == "0.10.0"
+    assert health["server_version"] == __version__ == "0.11.0"
     assert health["v4_capability"] == {
         "api_version": "v4",
         "capabilities": {"durable_rebuild": True},
@@ -129,13 +138,13 @@ async def test_context_without_v4_service_raises_unimplemented(
         (400, "INVALID_ARGUMENT"),
     ],
 )
-async def test_mcp_session_start_errors_reach_agent_not_internal_error(
+async def test_mcp_search_errors_reach_agent_not_internal_error(
     tmp_path: Path, status_code: int, expected_code: str
 ) -> None:
     settings = MCPSettings(MESA_WORKSPACE_ROOT=tmp_path, use_v4=True)
     v4_svc = MesaHttpV4Service(settings)
     mock_client = AsyncMock()
-    mock_client.start_session.side_effect = MesaAPIError(
+    mock_client.search.side_effect = MesaAPIError(
         status_code, "ERR", f"Error {status_code}"
     )
     v4_svc._http_client = mock_client

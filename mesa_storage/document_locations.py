@@ -35,3 +35,45 @@ def document_citation(
     if sheet == last_sheet:
         return {"sheet": sheet, "row_start": first_number, "row_end": last_number}
     return {}
+
+
+def document_locations_for_range(
+    locations: DocumentLocations, start: int, end: int
+) -> list[dict[str, str | int | None]]:
+    """Return file-coordinate entries covering the half-open slice ``[start, end)`` (D126)."""
+    if not locations or end <= start:
+        return []
+    idx = bisect_right(locations, start, key=itemgetter(0))
+    out: list[dict[str, str | int | None]] = []
+    while idx < len(locations):
+        seg_end, number, sheet = locations[idx]
+        seg_start = locations[idx - 1][0] if idx > 0 else 0
+        if seg_start >= end:
+            break
+        ov_start = max(seg_start, start)
+        ov_end = min(seg_end, end)
+        if ov_end > ov_start:
+            if sheet is None:
+                out.append(
+                    {
+                        "start": ov_start,
+                        "end": ov_end,
+                        "page": int(number),
+                        "sheet": None,
+                        "row_start": None,
+                        "row_end": None,
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "start": ov_start,
+                        "end": ov_end,
+                        "page": None,
+                        "sheet": str(sheet),
+                        "row_start": int(number),
+                        "row_end": int(number),
+                    }
+                )
+        idx += 1
+    return out

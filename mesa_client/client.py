@@ -1,5 +1,5 @@
 """
-MESA v0.10.0 Client SDK
+MESA v0.11.0 Client SDK
 
 A robust, type-safe Python client for the MESA memory system.
 Provides both synchronous and asynchronous implementations utilizing httpx.
@@ -11,10 +11,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypedDict
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from typing_extensions import Self
@@ -154,6 +155,16 @@ class V4DocumentSummaryResponse(TypedDict):
     model: str
 
 
+class V4OriginalFile(TypedDict):
+    """Downloaded original file bytes and metadata (D127)."""
+
+    content: bytes
+    content_type: str
+    filename: str
+    sha256: str
+    size_bytes: int
+
+
 class MesaClientError(Exception):
     """Base exception for MESA client errors."""
 
@@ -262,19 +273,44 @@ def _retry_after_seconds(response: httpx.Response, default: float = 5.0) -> floa
     return max(0.0, min(default, 10.0))
 
 
+def _rewind_files(files: Any) -> None:
+    """Rewind any seekable file handles in an httpx ``files`` argument before a request."""
+    if not files:
+        return
+    entries = files.values() if isinstance(files, dict) else (
+        item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        for item in files
+    )
+    for entry in entries:
+        candidate = (
+            entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
+        )
+        seek = getattr(candidate, "seek", None)
+        seekable = getattr(candidate, "seekable", None)
+        if callable(seek) and (not callable(seekable) or seekable()):
+            try:
+                seek(0)
+            except (OSError, ValueError):
+                pass
+
+
 def _parse_api_error(response: httpx.Response) -> MesaAPIError:
     """Parses an API error response and converts it into a MesaAPIError."""
     retry_after: float | None = None
     raw_retry = response.headers.get("Retry-After")
     if raw_retry is not None:
         try:
-            retry_after = max(0.0, min(float(raw_retry), 10.0))
+            parsed = float(raw_retry)
+            if parsed >= 0.0:
+                retry_after = min(parsed, 3600.0)
         except (ValueError, TypeError):
             pass
     data: Any = None
     try:
         data = response.json()
         error_resp = ErrorResponse(**data)
+        if retry_after is None and error_resp.retry_after is not None:
+            retry_after = min(float(error_resp.retry_after), 3600.0)
         return MesaAPIError(
             error_resp.status_code,
             error_resp.error,
@@ -286,6 +322,13 @@ def _parse_api_error(response: httpx.Response) -> MesaAPIError:
         detail = response.text
         if isinstance(data, dict) and "detail" in data:
             detail = str(data["detail"])
+        if retry_after is None and isinstance(data, dict) and data.get("retry_after") is not None:
+            try:
+                parsed_body = float(data["retry_after"])
+                if parsed_body >= 0.0:
+                    retry_after = min(parsed_body, 3600.0)
+            except (ValueError, TypeError):
+                pass
         return MesaAPIError(
             response.status_code,
             "UnknownError",
@@ -402,6 +445,32 @@ async def _async_retry(
             await asyncio.sleep(base_delay * (2 ** (network_attempt - 1)))
 
 
+def _original_file_from_response(response: httpx.Response) -> V4OriginalFile:
+    content = response.content
+    content_type = response.headers.get("Content-Type", "application/octet-stream")
+    disposition = response.headers.get("Content-Disposition", "")
+    filename = ""
+    match_ext = re.search(r"filename\*\s*=\s*UTF-8''([^;\s]+)", disposition, re.IGNORECASE)
+    if match_ext:
+        filename = unquote(match_ext.group(1))
+    else:
+        match_plain = re.search(r'filename\s*=\s*"([^"]+)"', disposition, re.IGNORECASE)
+        if match_plain:
+            filename = match_plain.group(1)
+    sha256 = (
+        response.headers.get("X-MESA-Original-SHA256")
+        or response.headers.get("ETag", "").strip('"')
+        or hashlib.sha256(content).hexdigest()
+    )
+    return {
+        "content": content,
+        "content_type": content_type,
+        "filename": filename,
+        "sha256": sha256,
+        "size_bytes": len(content),
+    }
+
+
 class MesaClient:
     """Synchronous MESA API client.
 
@@ -418,7 +487,7 @@ class MesaClient:
     ):
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
-        headers = {"User-Agent": "mesa-client/v0.10.0"}
+        headers = {"User-Agent": "mesa-client/v0.11.0"}
         if api_key:
             headers["X-API-Key"] = api_key
 
@@ -438,8 +507,8 @@ class MesaClient:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        """Internal request executor with error handling and retry logic."""
+    def _request_raw(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Internal request executor returning the raw httpx.Response."""
         if isinstance(kwargs.get("params"), dict):
             kwargs["params"] = {
                 key: value
@@ -448,6 +517,7 @@ class MesaClient:
             }
 
         def _op() -> httpx.Response:
+            _rewind_files(kwargs.get("files"))
             response = self._client.request(method, path, **kwargs)
             # Catch 4XX and 5XX status codes
             if 400 <= response.status_code < 600:
@@ -463,7 +533,11 @@ class MesaClient:
 
             return response
 
-        resp = _sync_retry(_op, self.max_retries)
+        return _sync_retry(_op, self.max_retries)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """Internal request executor with error handling and retry logic."""
+        resp = self._request_raw(method, path, **kwargs)
         return resp.json()  # type: ignore[str, Any]
 
 
@@ -483,7 +557,7 @@ class AsyncMesaClient:
     ):
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
-        headers = {"User-Agent": "mesa-client/v0.10.0"}
+        headers = {"User-Agent": "mesa-client/v0.11.0"}
         if api_key:
             headers["X-API-Key"] = api_key
 
@@ -503,8 +577,10 @@ class AsyncMesaClient:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.aclose()
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        """Internal request executor with error handling and retry logic."""
+    async def _request_raw(
+        self, method: str, path: str, **kwargs: Any
+    ) -> httpx.Response:
+        """Internal async request executor returning the raw httpx.Response."""
         if isinstance(kwargs.get("params"), dict):
             kwargs["params"] = {
                 key: value
@@ -513,6 +589,7 @@ class AsyncMesaClient:
             }
 
         async def _op() -> httpx.Response:
+            _rewind_files(kwargs.get("files"))
             response = await self._client.request(method, path, **kwargs)
             # Catch 4XX and 5XX status codes
             if 400 <= response.status_code < 600:
@@ -528,7 +605,11 @@ class AsyncMesaClient:
 
             return response
 
-        resp = await _async_retry(_op, self.max_retries)
+        return await _async_retry(_op, self.max_retries)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """Internal request executor with error handling and retry logic."""
+        resp = await self._request_raw(method, path, **kwargs)
         return resp.json()  # type: ignore[str, Any]
 
 
@@ -941,7 +1022,11 @@ class MesaV4Client(MesaClient):
     def get_context(
         self,
         *,
-        session_id: str,
+        session_id: str | None = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        agent_id: str | None = None,
+        dataset_ids: list[str] | None = None,
         query: str = "",
         token_budget: int = 2048,
         jurisdiction: str | None = None,
@@ -956,7 +1041,28 @@ class MesaV4Client(MesaClient):
             raise MesaValidationError(
                 "expand must be 'none', 'neighbors', or 'article'"
             )
-        params: dict[str, Any] = {
+        if session_id is not None:
+            params: dict[str, Any] = {
+                "query": query,
+                "token_budget": token_budget,
+                "jurisdiction": jurisdiction,
+                "valid_at": valid_at,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+            }
+            if retrieval_mode == "adaptive":
+                params["retrieval_mode"] = retrieval_mode
+            if expand != "none":
+                params["expand"] = expand
+            return self._request(
+                "GET",
+                f"/v4/sessions/{session_id}/context",
+                params=params,
+            )
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "workspace_id": workspace_id,
+            "dataset_ids": dataset_ids,
             "query": query,
             "token_budget": token_budget,
             "jurisdiction": jurisdiction,
@@ -964,14 +1070,16 @@ class MesaV4Client(MesaClient):
             "valid_from": valid_from,
             "valid_to": valid_to,
         }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
         if retrieval_mode == "adaptive":
-            params["retrieval_mode"] = retrieval_mode
+            payload["retrieval_mode"] = retrieval_mode
         if expand != "none":
-            params["expand"] = expand
+            payload["expand"] = expand
         return self._request(
-            "GET",
-            f"/v4/sessions/{session_id}/context",
-            params=params,
+            "POST",
+            "/v4/memory/context",
+            json=payload,
         )
 
     def add_document(
@@ -1028,7 +1136,7 @@ class MesaV4Client(MesaClient):
         deadline: float = 600.0,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Upload a PDF, DOCX, UDF, XLSX, TXT, or Markdown file."""
+        """Upload a PDF, DOCX, UDF, XLSX, CSV, TXT, or Markdown file."""
         fields = _document_upload_fields(
             session_id=session_id, tenant_id=tenant_id, workspace_id=workspace_id,
             agent_id=agent_id, dataset_id=dataset_id, document_id=document_id,
@@ -1112,6 +1220,28 @@ class MesaV4Client(MesaClient):
                 "end": end,
             },
         )
+
+    def get_document_original(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for one revision (D127)."""
+        resp = self._request_raw(
+            "GET",
+            f"/v4/documents/{quote(document_id, safe='')}/original",
+            params={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "revision_id": revision_id,
+            },
+        )
+        return _original_file_from_response(resp)
 
     def summarize_document(
         self,
@@ -1585,7 +1715,11 @@ class AsyncMesaV4Client(AsyncMesaClient):
     async def get_context(
         self,
         *,
-        session_id: str,
+        session_id: str | None = None,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        agent_id: str | None = None,
+        dataset_ids: list[str] | None = None,
         query: str = "",
         token_budget: int = 2048,
         jurisdiction: str | None = None,
@@ -1600,7 +1734,28 @@ class AsyncMesaV4Client(AsyncMesaClient):
             raise MesaValidationError(
                 "expand must be 'none', 'neighbors', or 'article'"
             )
-        params: dict[str, Any] = {
+        if session_id is not None:
+            params: dict[str, Any] = {
+                "query": query,
+                "token_budget": token_budget,
+                "jurisdiction": jurisdiction,
+                "valid_at": valid_at,
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+            }
+            if retrieval_mode == "adaptive":
+                params["retrieval_mode"] = retrieval_mode
+            if expand != "none":
+                params["expand"] = expand
+            return await self._request(
+                "GET",
+                f"/v4/sessions/{session_id}/context",
+                params=params,
+            )
+        payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "workspace_id": workspace_id,
+            "dataset_ids": dataset_ids,
             "query": query,
             "token_budget": token_budget,
             "jurisdiction": jurisdiction,
@@ -1608,14 +1763,16 @@ class AsyncMesaV4Client(AsyncMesaClient):
             "valid_from": valid_from,
             "valid_to": valid_to,
         }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
         if retrieval_mode == "adaptive":
-            params["retrieval_mode"] = retrieval_mode
+            payload["retrieval_mode"] = retrieval_mode
         if expand != "none":
-            params["expand"] = expand
+            payload["expand"] = expand
         return await self._request(
-            "GET",
-            f"/v4/sessions/{session_id}/context",
-            params=params,
+            "POST",
+            "/v4/memory/context",
+            json=payload,
         )
 
     async def add_document(
@@ -1672,7 +1829,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
         deadline: float = 600.0,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Upload a PDF, DOCX, UDF, XLSX, TXT, or Markdown file."""
+        """Upload a PDF, DOCX, UDF, XLSX, CSV, TXT, or Markdown file."""
         fields = _document_upload_fields(
             session_id=session_id, tenant_id=tenant_id, workspace_id=workspace_id,
             agent_id=agent_id, dataset_id=dataset_id, document_id=document_id,
@@ -1756,6 +1913,28 @@ class AsyncMesaV4Client(AsyncMesaClient):
                 "end": end,
             },
         )
+
+    async def get_document_original(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for one revision (D127)."""
+        resp = await self._request_raw(
+            "GET",
+            f"/v4/documents/{quote(document_id, safe='')}/original",
+            params={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "revision_id": revision_id,
+            },
+        )
+        return _original_file_from_response(resp)
 
     async def summarize_document(
         self,
@@ -2056,17 +2235,30 @@ class Mesa:
         valid_from: str | None = None,
         valid_to: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Search memory within the active dataset session."""
-        session_id = self._ensure_session()
-        resp = self._client.search(
-            session_id=session_id,
-            query=query,
-            document_ids=document_ids,
-            limit=limit,
-            valid_at=valid_at,
-            valid_from=valid_from,
-            valid_to=valid_to,
-        )
+        """Search memory within the active dataset without mutating scope or sessions."""
+        if self._session_id is not None:
+            resp = self._client.search(
+                session_id=self._session_id,
+                query=query,
+                document_ids=document_ids,
+                limit=limit,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+            )
+        else:
+            resp = self._client.search(
+                tenant_id=self.tenant_id,
+                workspace_id=self.workspace_id,
+                agent_id=self.agent_id,
+                dataset_ids=[self.dataset_id],
+                query=query,
+                document_ids=document_ids,
+                limit=limit,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+            )
         if isinstance(resp, dict):
             return list(resp.get("results", []))
         return list(resp)
@@ -2084,7 +2276,6 @@ class Mesa:
         retrieval_mode: Literal["single", "adaptive"] = "single",
     ) -> dict[str, Any]:
         """Ask a grounded question over the active local dataset (D103)."""
-        self._ensure_scope()
         return self._client.ask(
             question=question,
             tenant_id=self.tenant_id,
@@ -2112,17 +2303,31 @@ class Mesa:
         expand: Literal["none", "neighbors", "article"] = "none",
     ) -> str:
         """Return the wrapped context evidence for the given query."""
-        session_id = self._ensure_session()
-        resp = self._client.get_context(
-            session_id=session_id,
-            query=query,
-            token_budget=max_tokens,
-            valid_at=valid_at,
-            valid_from=valid_from,
-            valid_to=valid_to,
-            retrieval_mode=retrieval_mode,
-            expand=expand,
-        )
+        if self._session_id is not None:
+            resp = self._client.get_context(
+                session_id=self._session_id,
+                query=query,
+                token_budget=max_tokens,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+                retrieval_mode=retrieval_mode,
+                expand=expand,
+            )
+        else:
+            resp = self._client.get_context(
+                tenant_id=self.tenant_id,
+                workspace_id=self.workspace_id,
+                agent_id=self.agent_id,
+                dataset_ids=[self.dataset_id],
+                query=query,
+                token_budget=max_tokens,
+                valid_at=valid_at,
+                valid_from=valid_from,
+                valid_to=valid_to,
+                retrieval_mode=retrieval_mode,
+                expand=expand,
+            )
         return str(resp.get("context", ""))
 
     def get_document(self, document_id: str) -> dict[str, Any]:
@@ -2151,6 +2356,21 @@ class Mesa:
             revision_id=revision_id,
             start=start,
             end=end,
+        )
+
+    def get_document_original(
+        self,
+        document_id: str,
+        *,
+        revision_id: str | None = None,
+    ) -> V4OriginalFile:
+        """Download the stored original uploaded bytes for a revision (D127)."""
+        return self._client.get_document_original(
+            tenant_id=self.tenant_id,
+            workspace_id=self.workspace_id,
+            dataset_id=self.dataset_id,
+            document_id=document_id,
+            revision_id=revision_id,
         )
 
     def summarize(

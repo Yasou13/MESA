@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import secrets
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -539,7 +540,15 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="MESA API", version=__version__, lifespan=lifespan)
 
 
+_PROVIDER_ERROR_CODES = frozenset(
+    {"provider_busy", "provider_quota", "provider_auth", "provider_unreachable"}
+)
+_NON_RETRYABLE_PROVIDER_ERROR_CODES = frozenset({"provider_quota", "provider_auth"})
+
+
 def _canonical_error_code(status_code: int, detail: str) -> str:
+    if detail in _PROVIDER_ERROR_CODES:
+        return detail
     normalized = detail.casefold()
     if status_code == 409 and "session is not active" in normalized:
         return "SESSION_INACTIVE"
@@ -561,13 +570,42 @@ def _canonical_error_code(status_code: int, detail: str) -> str:
     }.get(status_code, "HTTP_ERROR")
 
 
-def _canonical_error_body(status_code: int, detail: str) -> dict[str, object]:
-    return {
+def _retry_after_from_headers(headers: Mapping[str, str] | None) -> float | None:
+    if not headers:
+        return None
+    for key, value in headers.items():
+        if key.lower() == "retry-after":
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return None
+            if parsed >= 0.0:
+                return parsed
+            return None
+    return None
+
+
+def _canonical_error_body(
+    status_code: int,
+    detail: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    retryable = (
+        False
+        if detail in _NON_RETRYABLE_PROVIDER_ERROR_CODES
+        else status_code in {408, 429, 502, 503, 504}
+    )
+    body: dict[str, object] = {
         "error": _canonical_error_code(status_code, detail),
         "detail": detail,
         "status_code": status_code,
-        "retryable": status_code in {408, 429, 502, 503, 504},
+        "retryable": retryable,
     }
+    retry_after = _retry_after_from_headers(headers)
+    if retry_after is not None:
+        body["retry_after"] = retry_after
+    return body
 
 
 @app.exception_handler(HTTPException)
@@ -577,7 +615,7 @@ async def canonical_http_exception_response(
     detail = str(exc.detail)
     return JSONResponse(
         status_code=exc.status_code,
-        content=_canonical_error_body(exc.status_code, detail),
+        content=_canonical_error_body(exc.status_code, detail, headers=exc.headers),
         headers=exc.headers,
     )
 
