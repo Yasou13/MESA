@@ -734,6 +734,57 @@ class MesaV4Client(MesaClient):
             params={"tenant_id": tenant_id, "workspace_id": workspace_id},
         )
 
+    def rename_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        name: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "PATCH",
+            f"/v4/catalog/datasets/{dataset_id}",
+            json={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "name": name,
+            },
+        )
+
+    def delete_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "DELETE",
+            f"/v4/catalog/datasets/{dataset_id}",
+            params={"tenant_id": tenant_id, "workspace_id": workspace_id},
+        )
+
+    def rename_document(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        title: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "PATCH",
+            f"/v4/documents/{document_id}",
+            json={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "title": title,
+            },
+        )
+
     def create_document(
         self,
         *,
@@ -1431,6 +1482,57 @@ class AsyncMesaV4Client(AsyncMesaClient):
             "GET",
             "/v4/catalog/datasets",
             params={"tenant_id": tenant_id, "workspace_id": workspace_id},
+        )
+
+    async def rename_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        name: str,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "PATCH",
+            f"/v4/catalog/datasets/{dataset_id}",
+            json={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "name": name,
+            },
+        )
+
+    async def delete_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "DELETE",
+            f"/v4/catalog/datasets/{dataset_id}",
+            params={"tenant_id": tenant_id, "workspace_id": workspace_id},
+        )
+
+    async def rename_document(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        title: str,
+    ) -> dict[str, Any]:
+        return await self._request(
+            "PATCH",
+            f"/v4/documents/{document_id}",
+            json={
+                "tenant_id": tenant_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset_id,
+                "title": title,
+            },
         )
 
     async def create_document(
@@ -2428,6 +2530,35 @@ class Mesa:
     def reclaim(self) -> dict[str, Any]:
         """Run explicit physical reclaim of purged storage artifacts (D130 b)."""
         return self._client.reclaim(tenant_id=self.tenant_id)
+
+    def rename_dataset(
+        self, name: str, *, dataset_id: str | None = None
+    ) -> dict[str, Any]:
+        """Rename a dataset's display name inside the current workspace (D131)."""
+        return self._client.rename_dataset(
+            tenant_id=self.tenant_id,
+            workspace_id=self.workspace_id,
+            dataset_id=dataset_id or self.dataset_id,
+            name=name,
+        )
+
+    def delete_dataset(self, dataset_id: str | None = None) -> dict[str, Any]:
+        """Durably delete a dataset and purge all of its documents (D131)."""
+        return self._client.delete_dataset(
+            tenant_id=self.tenant_id,
+            workspace_id=self.workspace_id,
+            dataset_id=dataset_id or self.dataset_id,
+        )
+
+    def rename_document(self, document_id: str, title: str) -> dict[str, Any]:
+        """Rename a document's display title inside the current dataset (D131)."""
+        return self._client.rename_document(
+            tenant_id=self.tenant_id,
+            workspace_id=self.workspace_id,
+            dataset_id=self.dataset_id,
+            document_id=document_id,
+            title=title,
+        )
 
     def close(self) -> None:
         """Close the underlying client."""

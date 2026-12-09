@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Catalog management (D131):** Added `PATCH /v4/catalog/datasets/{dataset_id}`
+  (display-name rename, `OWNER`), `PATCH /v4/documents/{document_id}` (title
+  rename, `WRITER`), and `DELETE /v4/catalog/datasets/{dataset_id}` (`OWNER` or
+  `PURGE`, durable `DELETING` fence followed by retryable per-document purge,
+  dataset FTS/session/binding/RBAC cleanup, and removal from listings), plus
+  matching sync/async SDK and `Mesa` helpers (`rename_dataset`, `delete_dataset`,
+  `rename_document`).
 - **Physical reclaim (D130 b):** `POST /v4/admin/reclaim` (`OWNER` / control
   `ADMIN`) and SDK `reclaim()` (`MesaV4Client`, `AsyncMesaV4Client`, `Mesa`)
   compact LanceDB tables and remove old versions under exclusive ownership,

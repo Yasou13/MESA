@@ -199,6 +199,23 @@ class V4OperationResponse(BaseModel):
     completed_at: str | None = None
 
 
+class V4DatasetRenameRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier
+    workspace_id: PublicIdentifier
+    name: str = Field(min_length=1, max_length=256)
+
+
+class V4DocumentRenameRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier
+    workspace_id: PublicIdentifier
+    dataset_id: PublicIdentifier
+    title: str = Field(min_length=1, max_length=512)
+
+
 class V4DatasetRequest(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True)
 
@@ -1483,6 +1500,117 @@ def create_v4_router(
             visible.append(dataset)
         return {"datasets": visible}
 
+    @router.patch("/catalog/datasets/{dataset_id}")
+    async def rename_dataset(
+        dataset_id: PublicIdentifier,
+        request: Request,
+        payload: V4DatasetRenameRequest,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=payload.tenant_id,
+            workspace_id=payload.workspace_id,
+            dataset_ids=[dataset_id],
+            required_role="OWNER",
+        )
+        await _require_mutation_admission(dao)
+        try:
+            return await dao.rename_v4_dataset(
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                dataset_id=dataset_id,
+                name=payload.name,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.delete("/catalog/datasets/{dataset_id}", status_code=202)
+    async def delete_dataset(
+        dataset_id: PublicIdentifier,
+        tenant_id: PublicIdentifier,
+        workspace_id: PublicIdentifier,
+        request: Request,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        principal = _active_principal(request)
+        is_owner = await access_control.check_scope_role(
+            str(principal.principal_id),
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            dataset_id=dataset_id,
+            required_role="OWNER",
+        )
+        has_purge = await access_control.check_dataset_permission(
+            str(principal.principal_id),
+            tenant_id=tenant_id,
+            dataset_id=dataset_id,
+            permission="PURGE",
+        )
+        if not (is_owner or has_purge):
+            raise HTTPException(
+                status_code=403,
+                detail="OWNER role or PURGE permission required",
+            )
+        await _require_mutation_admission(dao)
+        try:
+            result = await dao.delete_v4_dataset(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_id=dataset_id,
+                acting_principal_id=str(principal.principal_id),
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PurgeRetryPendingError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="dataset_delete_pending",
+                headers={"Retry-After": "5"},
+            ) from exc
+        if result.get("state") == "DELETED":
+            result["grants_revoked"] = await access_control.purge_dataset_grants(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_id=dataset_id,
+            )
+        return result
+
+    @router.patch("/documents/{document_id}")
+    async def rename_document(
+        document_id: SourceIdentifier,
+        request: Request,
+        payload: V4DocumentRenameRequest,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=payload.tenant_id,
+            workspace_id=payload.workspace_id,
+            dataset_ids=[payload.dataset_id],
+            required_role="WRITER",
+        )
+        await _require_mutation_admission(dao)
+        try:
+            return await dao.rename_v4_document(
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                dataset_id=payload.dataset_id,
+                document_id=document_id,
+                title=payload.title,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.post("/catalog/documents", status_code=201)
     async def create_document(
         request: Request,
@@ -1636,6 +1764,8 @@ def create_v4_router(
                     "superseded",
                     "belong",
                     "purged",
+                    "deleting",
+                    "deleted",
                 )
             ):
                 raise HTTPException(status_code=409, detail=msg) from exc

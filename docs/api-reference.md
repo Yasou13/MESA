@@ -60,8 +60,11 @@ olur. Offline işletim prosedürü
 | `GET` | `/v4/catalog/workspaces` | Görünür kapsamda `READER` | Workspace listeler |
 | `POST` | `/v4/catalog/datasets` | Dataset/workspace `OWNER` | Dataset oluşturur |
 | `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler (`document_count` ve `not_ready_count` dahil) |
+| `PATCH` | `/v4/catalog/datasets/{dataset_id}` | Dataset `OWNER` | Dataset görünen adını (`name`) günceller (`409` çakışma veya silinen dataset için) |
+| `DELETE` | `/v4/catalog/datasets/{dataset_id}` | Dataset `OWNER` veya `PURGE` | Dataset'i önce yazmaya kapatır (`DELETING`), tüm belgeleri D130 ile purge eder, FTS/session/grant/binding temizler (`DELETED`) |
 | `POST` | `/v4/catalog/documents` | Dataset `WRITER` | Document oluşturur |
 | `GET` | `/v4/catalog/documents` | Dataset `READER` | Document listeler |
+| `PATCH` | `/v4/documents/{document_id}` | Dataset `WRITER` | Belgenin görünen başlığını (`title`) günceller (`409` purge edilmiş belge için) |
 | `POST` | `/v4/catalog/revisions` | Dataset `WRITER` | Immutable revision oluşturur |
 | `GET` | `/v4/catalog/revisions` | Dataset `READER` | Revision listeler |
 | `POST` | `/v4/catalog/source-chunks` | Dataset `WRITER` | Exact source chunk oluşturur |
