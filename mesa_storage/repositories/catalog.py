@@ -330,11 +330,13 @@ class CatalogRepository:
             )
             dataset_created = bool(insert_cursor.rowcount == 1)
             async with db.execute(
-                "SELECT tenant_id, workspace_id FROM datasets WHERE dataset_id = ?",
+                "SELECT tenant_id, workspace_id, status FROM datasets WHERE dataset_id = ?",
                 (dataset_id,),
             ) as cursor:
                 row = await cursor.fetchone()
             if row is None or row[0] != tenant_id or row[1] != workspace_id:
                 raise ValueError("dataset identity collides with another catalog scope")
+            if str(row[2]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(row[2]).lower()}")
             await db.commit()
         return dataset_created

@@ -584,6 +584,31 @@ class AccessControl:
             ) as cursor:
                 return await cursor.fetchone() is not None
 
+    async def purge_dataset_grants(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+    ) -> dict[str, int]:
+        """Revoke all dataset-scoped roles and explicit permissions for a deleted dataset."""
+        async with self._connect() as db:
+            role_cursor = await db.execute(
+                "DELETE FROM principal_dataset_roles "
+                "WHERE tenant_id = ? AND workspace_id = ? AND dataset_id = ?",
+                (tenant_id, workspace_id, dataset_id),
+            )
+            perm_cursor = await db.execute(
+                "DELETE FROM principal_dataset_permissions "
+                "WHERE tenant_id = ? AND dataset_id = ?",
+                (tenant_id, dataset_id),
+            )
+            await db.commit()
+        return {
+            "dataset_roles_revoked": int(role_cursor.rowcount or 0),
+            "dataset_permissions_revoked": int(perm_cursor.rowcount or 0),
+        }
+
     async def close(self) -> None:
         """Mark the controller as closed.
 

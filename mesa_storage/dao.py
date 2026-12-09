@@ -922,12 +922,14 @@ class MemoryDAO:
                 create=True,
             )
             async with db.execute(
-                "SELECT tenant_id FROM datasets WHERE dataset_id = ?",
+                "SELECT tenant_id, status FROM datasets WHERE dataset_id = ?",
                 (dataset_id,),
             ) as cursor:
                 dataset = await cursor.fetchone()
             if dataset is None or dataset[0] != tenant_id:
                 raise ValueError("dataset does not belong to tenant")
+            if str(dataset[1]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(dataset[1]).lower()}")
             await db.execute(
                 "INSERT OR IGNORE INTO documents "
                 "(document_id, tenant_id, dataset_id, external_ref, title) "
@@ -1046,6 +1048,15 @@ class MemoryDAO:
                     kind="revision",
                     external_id=supersedes_revision_id,
                 )
+            async with db.execute(
+                "SELECT tenant_id, status FROM datasets WHERE dataset_id = ?",
+                (dataset_id,),
+            ) as cursor:
+                ds_row = await cursor.fetchone()
+            if ds_row is None or ds_row[0] != tenant_id:
+                raise ValueError("dataset does not belong to tenant")
+            if str(ds_row[1]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(ds_row[1]).lower()}")
             async with db.execute(
                 "SELECT tenant_id, dataset_id, status FROM documents WHERE document_id = ?",
                 (document_id,),
@@ -2049,11 +2060,14 @@ class MemoryDAO:
                     external_id=supersedes_revision_id,
                 )
             async with db.execute(
-                "SELECT tenant_id FROM datasets WHERE dataset_id = ?", (dataset_id,)
+                "SELECT tenant_id, status FROM datasets WHERE dataset_id = ?",
+                (dataset_id,),
             ) as cursor:
                 dataset = await cursor.fetchone()
             if dataset is None or dataset[0] != tenant_id:
                 raise ValueError("dataset does not belong to tenant")
+            if str(dataset[1]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(dataset[1]).lower()}")
             await db.execute(
                 "INSERT OR IGNORE INTO documents "
                 "(document_id, tenant_id, dataset_id, external_ref, title) "
@@ -2404,7 +2418,7 @@ class MemoryDAO:
                 "  WHERE doc.tenant_id = ? AND UPPER(doc.status) != 'PURGED' "
                 "  GROUP BY doc.dataset_id "
                 ") doc_stats ON doc_stats.dataset_id = d.dataset_id "
-                "WHERE d.tenant_id = ? AND d.workspace_id = ? "
+                "WHERE d.tenant_id = ? AND d.workspace_id = ? AND d.status = 'ACTIVE' "
                 "ORDER BY d.name, di.external_id",
                 (tenant_id, tenant_id, workspace_id),
             ) as cursor:
@@ -2415,6 +2429,287 @@ class MemoryDAO:
                     item["not_ready_count"] = int(item.get("not_ready_count") or 0)
                     rows.append(item)
                 return rows
+
+    async def rename_v4_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        name: str,
+    ) -> dict[str, Any]:
+        """Update the display name of an active dataset inside its workspace (D131)."""
+        normalized_name = name.strip()
+        if not normalized_name:
+            raise ValueError("dataset name must not be empty")
+        external_workspace_id = workspace_id
+        external_dataset_id = dataset_id
+        async with self._sql.transaction() as db:
+            physical_workspace = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="workspace",
+                external_id=external_workspace_id,
+            )
+            physical_dataset = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="dataset",
+                external_id=external_dataset_id,
+            )
+            async with db.execute(
+                "SELECT tenant_id, workspace_id, name, status, created_at "
+                "FROM datasets WHERE dataset_id = ?",
+                (physical_dataset,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if (
+                row is None
+                or row["tenant_id"] != tenant_id
+                or row["workspace_id"] != physical_workspace
+            ):
+                raise CatalogIdentityNotFoundError("dataset not found in workspace")
+            if str(row["status"]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(row['status']).lower()}")
+            try:
+                await db.execute(
+                    "UPDATE datasets SET name = ? WHERE dataset_id = ?",
+                    (normalized_name, physical_dataset),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    "dataset name already exists in workspace"
+                ) from exc
+            await db.commit()
+        return {
+            "dataset_id": external_dataset_id,
+            "tenant_id": tenant_id,
+            "workspace_id": external_workspace_id,
+            "name": normalized_name,
+            "status": "ACTIVE",
+            "created_at": row["created_at"],
+        }
+
+    async def rename_v4_document(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        document_id: str,
+        title: str,
+    ) -> dict[str, Any]:
+        """Update the display title of an active document inside its dataset (D131)."""
+        normalized_title = title.strip()
+        if not normalized_title:
+            raise ValueError("document title must not be empty")
+        external_workspace_id = workspace_id
+        external_dataset_id = dataset_id
+        external_document_id = document_id
+        async with self._sql.transaction() as db:
+            physical_workspace = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="workspace",
+                external_id=external_workspace_id,
+            )
+            physical_dataset = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="dataset",
+                external_id=external_dataset_id,
+            )
+            async with db.execute(
+                "SELECT tenant_id, workspace_id, status FROM datasets WHERE dataset_id = ?",
+                (physical_dataset,),
+            ) as cursor:
+                ds_row = await cursor.fetchone()
+            if (
+                ds_row is None
+                or ds_row["tenant_id"] != tenant_id
+                or ds_row["workspace_id"] != physical_workspace
+            ):
+                raise CatalogIdentityNotFoundError("dataset not found in workspace")
+            if str(ds_row["status"]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(ds_row['status']).lower()}")
+            physical_document = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="document",
+                external_id=external_document_id,
+            )
+            async with db.execute(
+                "SELECT tenant_id, dataset_id, external_ref, title, status, created_at "
+                "FROM documents WHERE document_id = ? AND dataset_id = ?",
+                (physical_document, physical_dataset),
+            ) as cursor:
+                doc_row = await cursor.fetchone()
+            if doc_row is None or doc_row["tenant_id"] != tenant_id:
+                raise CatalogIdentityNotFoundError("document not found in dataset")
+            if str(doc_row["status"]).upper() == "PURGED":
+                raise ValueError("document is purged")
+            await db.execute(
+                "UPDATE documents SET title = ? WHERE document_id = ? AND status != 'PURGED'",
+                (normalized_title, physical_document),
+            )
+            await db.commit()
+        await self.invalidate_search_scope_cache()
+        return {
+            "document_id": external_document_id,
+            "tenant_id": tenant_id,
+            "workspace_id": external_workspace_id,
+            "dataset_id": external_dataset_id,
+            "title": normalized_title,
+            "external_ref": doc_row["external_ref"],
+            "status": doc_row["status"],
+            "created_at": doc_row["created_at"],
+        }
+
+    async def delete_v4_dataset(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        dataset_id: str,
+        acting_principal_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Durably fence a dataset, purge every document via D130, and retire it (D131).
+
+        Phase 1 commits ``status = 'DELETING'`` (blocking all new sessions and writes)
+        and closes active sessions/bindings before enumerating documents.
+        Phase 2 purges each remaining non-purged document; if interrupted mid-way,
+        retrying continues with the remaining documents.
+        Phase 3 drops the dataset's persistent FTS5 table, cleans session links,
+        releases the display name, and marks ``status = 'DELETED'``.
+        """
+        external_workspace_id = workspace_id
+        external_dataset_id = dataset_id
+        sessions_ended = 0
+        bindings_disabled = 0
+
+        # Phase 1: durable non-writable state committed first.
+        async with self._sql.transaction() as db:
+            physical_workspace = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="workspace",
+                external_id=external_workspace_id,
+            )
+            physical_dataset = await self._catalog.resolve_id_in_tx(
+                db,
+                tenant_id=tenant_id,
+                kind="dataset",
+                external_id=external_dataset_id,
+            )
+            async with db.execute(
+                "SELECT tenant_id, workspace_id, status FROM datasets WHERE dataset_id = ?",
+                (physical_dataset,),
+            ) as cursor:
+                ds_row = await cursor.fetchone()
+            if (
+                ds_row is None
+                or ds_row["tenant_id"] != tenant_id
+                or ds_row["workspace_id"] != physical_workspace
+            ):
+                raise CatalogIdentityNotFoundError("dataset not found in workspace")
+            current_status = str(ds_row["status"]).upper()
+            if current_status == "DELETED":
+                await db.commit()
+                return {
+                    "dataset_id": external_dataset_id,
+                    "tenant_id": tenant_id,
+                    "workspace_id": external_workspace_id,
+                    "state": "DELETED",
+                    "purged_documents": 0,
+                    "remaining_documents": 0,
+                    "sessions_ended": 0,
+                    "bindings_disabled": 0,
+                }
+            if current_status != "DELETING":
+                await db.execute(
+                    "UPDATE datasets SET status = 'DELETING' WHERE dataset_id = ?",
+                    (physical_dataset,),
+                )
+            sess_cur = await db.execute(
+                "UPDATE v4_sessions SET status = 'ENDED', "
+                "ended_at = COALESCE(ended_at, CURRENT_TIMESTAMP) "
+                "WHERE status = 'ACTIVE' AND session_id IN ("
+                "  SELECT session_id FROM v4_session_datasets WHERE dataset_id = ?"
+                ")",
+                (physical_dataset,),
+            )
+            sessions_ended = int(sess_cur.rowcount or 0)
+            bind_cur = await db.execute(
+                "UPDATE mcp_project_bindings SET enabled = 0 "
+                "WHERE tenant_id = ? AND workspace_id = ? AND dataset_id = ? "
+                "AND enabled != 0",
+                (tenant_id, external_workspace_id, external_dataset_id),
+            )
+            bindings_disabled = int(bind_cur.rowcount or 0)
+            await db.commit()
+
+        await self.invalidate_search_scope_cache()
+
+        # Phase 2: retryable per-document purge through P22-02.
+        async with self._sql.connection() as db:
+            async with db.execute(
+                "SELECT d.document_id, COALESCE(ci.external_id, d.document_id) AS ext_doc_id "
+                "FROM documents d "
+                "LEFT JOIN v4_catalog_identities ci ON ci.tenant_id = d.tenant_id "
+                "AND ci.kind = 'document' AND ci.physical_id = d.document_id "
+                "WHERE d.tenant_id = ? AND d.dataset_id = ? AND UPPER(d.status) != 'PURGED' "
+                "ORDER BY d.created_at, d.document_id",
+                (tenant_id, physical_dataset),
+            ) as cursor:
+                pending_docs = [dict(row) for row in await cursor.fetchall()]
+
+        purged_documents = 0
+        for doc in pending_docs:
+            await self.purge_v4_document(
+                tenant_id=tenant_id,
+                dataset_id=external_dataset_id,
+                document_id=str(doc["ext_doc_id"]),
+                acting_principal_id=acting_principal_id,
+            )
+            purged_documents += 1
+
+        # Phase 3: verify zero unpurged documents, drop dataset FTS, retire dataset row.
+        async with self._sql.transaction() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM documents "
+                "WHERE tenant_id = ? AND dataset_id = ? AND UPPER(status) != 'PURGED'",
+                (tenant_id, physical_dataset),
+            ) as cursor:
+                remaining = int((await cursor.fetchone())[0])
+            if remaining > 0:
+                await db.commit()
+                raise PurgeRetryPendingError(
+                    f"dataset deletion incomplete: {remaining} document(s) remain unpurged"
+                )
+            dataset_fts = _dataset_fts_table_name(tenant_id, physical_dataset)
+            await db.execute(f"DROP TABLE IF EXISTS main.{dataset_fts}")
+            await db.execute(
+                "DELETE FROM v4_session_datasets WHERE dataset_id = ?",
+                (physical_dataset,),
+            )
+            await db.execute(
+                "UPDATE datasets SET status = 'DELETED', name = ? WHERE dataset_id = ?",
+                (f"deleted:{physical_dataset}", physical_dataset),
+            )
+            await db.commit()
+
+        await self.invalidate_search_scope_cache()
+        await self._sql.checkpoint("TRUNCATE")
+        return {
+            "dataset_id": external_dataset_id,
+            "tenant_id": tenant_id,
+            "workspace_id": external_workspace_id,
+            "state": "DELETED",
+            "purged_documents": purged_documents,
+            "remaining_documents": 0,
+            "sessions_ended": sessions_ended,
+            "bindings_disabled": bindings_disabled,
+        }
 
     async def end_v4_session(self, session_id: str) -> bool:
         async with self._sql.transaction() as db:
@@ -3894,11 +4189,14 @@ class MemoryDAO:
                         external_id=supersedes_revision_id,
                     )
                 async with db.execute(
-                    "SELECT tenant_id FROM datasets WHERE dataset_id = ?", (dataset_id,)
+                    "SELECT tenant_id, status FROM datasets WHERE dataset_id = ?",
+                    (dataset_id,),
                 ) as cursor:
                     dataset = await cursor.fetchone()
                 if dataset is None or dataset[0] != tenant_id:
                     raise ValueError("dataset does not belong to tenant")
+                if str(dataset[1]).upper() != "ACTIVE":
+                    raise ValueError(f"dataset is {str(dataset[1]).lower()}")
                 await db.execute(
                     "INSERT OR IGNORE INTO documents "
                     "(document_id, tenant_id, dataset_id, title) VALUES (?, ?, ?, ?)",
