@@ -174,6 +174,12 @@ class V4OperationProgress(BaseModel):
     total: int = Field(ge=0)
 
 
+class V4ReclaimRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier | None = None
+
+
 class V4OperationResponse(BaseModel):
     """Content-free control-plane view of one durable operation."""
 
@@ -807,6 +813,38 @@ def _active_principal(request: Request):
         raise HTTPException(
             status_code=401, detail="Active authenticated principal required"
         )
+    return principal
+
+
+async def _require_reclaim_owner(
+    request: Request,
+    dao: MemoryDAO,
+    access_control: AccessControl,
+    *,
+    tenant_id: str | None = None,
+):
+    principal = _active_principal(request)
+    principal_id = str(principal.principal_id)
+    if await access_control.check_control_role(principal_id, "ADMIN"):
+        return principal
+    tenant_ids = await dao.list_v4_tenant_ids()
+    required_tenants: list[str] = list(tenant_ids)
+    if tenant_id is not None and tenant_id not in required_tenants:
+        required_tenants.append(tenant_id)
+    if not required_tenants:
+        required_tenants = ["local"]
+    for tid in required_tenants:
+        if not await access_control.check_scope_role(
+            principal_id,
+            tenant_id=tid,
+            workspace_id="",
+            dataset_id="",
+            required_role="OWNER",
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="OWNER role required for physical reclaim",
+            )
     return principal
 
 
@@ -1764,6 +1802,21 @@ def create_v4_router(
                 status_code=409, detail="A projection rebuild is already active"
             ) from exc
         return _public_operation(operation)
+
+    @router.post("/admin/reclaim", status_code=200)
+    async def reclaim_storage(
+        request: Request,
+        payload: V4ReclaimRequest | None = None,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_reclaim_owner(
+            request,
+            dao,
+            access_control,
+            tenant_id=payload.tenant_id if payload is not None else None,
+        )
+        return await dao.reclaim_storage()
 
     @router.post(
         "/operations/rebuild",

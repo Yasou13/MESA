@@ -92,9 +92,17 @@ performs **logical erasure** of the document from MESA's live stores:
   - Logical erasure does not rewrite historical LanceDB table versions,
     pre-existing SQLite WAL pages held by concurrent readers, superseded rebuild
     generations, or rebuild backups during the hot purge request. Run explicit
-    physical reclaim (`POST /v4/admin/reclaim` / `mesa reclaim`) to compact
-    historical versions, verify WAL truncation, and remove MESA-created rebuild
-    copies.
+    physical reclaim (`POST /v4/admin/reclaim`, requiring tenant `OWNER` or
+    control `ADMIN`; SDK `client.reclaim()` / `Mesa.reclaim()`; CLI
+    `mesa reclaim`) after purges and worker drain (typically during a quiet
+    window or on a KVKK compliance schedule). Reclaim acquires exclusive
+    ownership, compacts LanceDB and deletes old table versions, runs
+    `PRAGMA wal_checkpoint(TRUNCATE)` and explicitly reports `busy` if another
+    reader holds a snapshot, deletes superseded rebuild generations, MESA-made
+    rebuild backups and leftover `kuzu_db` files, then verifies by ID that no
+    purged row or vector remains readable in any remaining version. Re-running
+    reclaim after a busy reader closes or when nothing remains is safe and
+    idempotent.
   - Copies outside MESA's store (user-managed backups, filesystem snapshots,
     other machines, or text already sent to an external LLM provider or client)
     are outside Core's erasure boundary and must be governed by your own

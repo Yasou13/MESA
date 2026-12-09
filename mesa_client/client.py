@@ -1016,6 +1016,12 @@ class MesaV4Client(MesaClient):
             },
         )
 
+    def reclaim(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        return self._request("POST", "/v4/admin/reclaim", json=body)
+
     def end_session(self, *, session_id: str) -> dict[str, Any]:
         return self._request("POST", f"/v4/sessions/{session_id}/end")
 
@@ -1708,6 +1714,12 @@ class AsyncMesaV4Client(AsyncMesaClient):
                 "dataset_id": dataset_id,
             },
         )
+
+    async def reclaim(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
+        return await self._request("POST", "/v4/admin/reclaim", json=body)
 
     async def end_session(self, *, session_id: str) -> dict[str, Any]:
         return await self._request("POST", f"/v4/sessions/{session_id}/end")
@@ -2412,6 +2424,10 @@ class Mesa:
             dataset_id=self.dataset_id,
             document_id=doc_id,
         )
+
+    def reclaim(self) -> dict[str, Any]:
+        """Run explicit physical reclaim of purged storage artifacts (D130 b)."""
+        return self._client.reclaim(tenant_id=self.tenant_id)
 
     def close(self) -> None:
         """Close the underlying client."""

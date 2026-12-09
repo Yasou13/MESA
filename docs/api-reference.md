@@ -65,9 +65,16 @@ olur. Offline işletim prosedürü
 | `POST` | `/v4/catalog/revisions` | Dataset `WRITER` | Immutable revision oluşturur |
 | `GET` | `/v4/catalog/revisions` | Dataset `READER` | Revision listeler |
 | `POST` | `/v4/catalog/source-chunks` | Dataset `WRITER` | Exact source chunk oluşturur |
-| `DELETE` | `/v4/catalog/documents/{document_id}` | Dataset `OWNER` + `PURGE` | Kaynak sahipli purge başlatır |
+| `DELETE` | `/v4/catalog/documents/{document_id}` | Dataset `OWNER` + `PURGE` | Kaynak sahipli logical erasure (purge) başlatır |
+| `POST` | `/v4/admin/reclaim` | Tenant `OWNER` veya control `ADMIN` | Fiziksel geri kazanım (LanceDB compaction/version cleanup, WAL `TRUNCATE` doğrulaması, eski rebuild kopyaları ve artık `kuzu_db` temizliği) |
 
-Document purge erases its source and extracted text while retaining identifiers and hashes; shared assertion/entity text remains while another document still owns it.
+Document purge performs logical erasure of all document-derived fields while
+retaining only an allowlisted tombstone (opaque internal ID, state, timestamps,
+acting principal); shared assertion/entity fields stay searchable for surviving
+owners. Run `POST /v4/admin/reclaim` (or `mesa reclaim`) after purges when you
+also need historical LanceDB versions, WAL pages, superseded rebuild
+generations, rebuild backups, or legacy `kuzu_db` files physically removed and
+verified. See [Security and privacy](security-and-privacy.md).
 
 Catalog IDs are tenant-scoped public IDs; physical storage keys are not public
 aliases. Revision/chunk identity, finalization and the distinction between

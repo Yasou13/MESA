@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Physical reclaim (D130 b):** `POST /v4/admin/reclaim` (`OWNER` / control
+  `ADMIN`) and SDK `reclaim()` (`MesaV4Client`, `AsyncMesaV4Client`, `Mesa`)
+  compact LanceDB tables and remove old versions under exclusive ownership,
+  checkpoint(`TRUNCATE`) the SQLite WAL while explicitly reporting `busy`
+  readers, remove superseded rebuild generations, MESA rebuild backups and
+  leftover `kuzu_db` files, and verify by ID that no purged row or vector
+  remains readable in any remaining version.
+
 ### Changed
 
 - **Logical erasure (KVKK / D130):** `DELETE /v4/catalog/documents/{id}` now
