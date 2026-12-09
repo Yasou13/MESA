@@ -2336,7 +2336,8 @@ def create_v4_router(
                                 raise
                     else:
                         revision = await dao.create_v4_revision(
-                            **scope,
+                            tenant_id=tenant_id,
+                            dataset_id=payload.dataset_id,
                             document_id=payload.document_id,
                             revision_id=revision_id,
                             revision_number=max(
