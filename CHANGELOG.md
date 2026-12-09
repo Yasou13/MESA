@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `GET /v4/catalog/documents` now returns an empty list (`200 {"documents": []}`)
+  instead of `500` when a caller has `READER` permission on a dataset that has
+  not been provisioned yet; unauthorized callers still receive `403`.
+- Local embedding initialization now normalizes empty `model_revision` strings
+  in the direct constructor, classifies load failures (`dependency_missing`,
+  `cached_revision_missing`, `other`), emits one bounded diagnostic without
+  paths or secrets, and chains the original failure internally on unavailable
+  errors.
+- Updated `AsyncEngine`'s docstring in `mesa_storage/sqlite_engine.py` to match
+  the configured 15-second `busy_timeout`.
+
 ## [0.11.0] - 2026-12-01
 
 [Release notes](docs/release-notes-0.11.0.md)

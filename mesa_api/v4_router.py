@@ -1489,11 +1489,13 @@ def create_v4_router(
             dataset_ids=[dataset_id],
             required_role="READER",
         )
-        return {
-            "documents": await dao.list_v4_documents(
+        try:
+            documents = await dao.list_v4_documents(
                 tenant_id=tenant_id, dataset_id=dataset_id
             )
-        }
+        except CatalogIdentityNotFoundError:
+            return {"documents": []}
+        return {"documents": documents}
 
     @router.post("/catalog/revisions", status_code=201)
     async def create_revision(
