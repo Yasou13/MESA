@@ -31,15 +31,19 @@ from mesa_memory.config import (
 logger = logging.getLogger("MESA_EmbeddingService")
 
 
-EMBEDDING_FAILURE_DEPENDENCY_MISSING = "dependency_missing"
-EMBEDDING_FAILURE_CACHED_REVISION_MISSING = "cached_revision_missing"
-EMBEDDING_FAILURE_LOAD_FAILED = "other"
-
 EmbeddingLoadFailureReason = Literal[
     "dependency_missing",
     "cached_revision_missing",
     "other",
 ]
+
+EMBEDDING_FAILURE_DEPENDENCY_MISSING: Literal["dependency_missing"] = (
+    "dependency_missing"
+)
+EMBEDDING_FAILURE_CACHED_REVISION_MISSING: Literal["cached_revision_missing"] = (
+    "cached_revision_missing"
+)
+EMBEDDING_FAILURE_LOAD_FAILED: Literal["other"] = "other"
 
 _CACHE_MISS_EXCEPTION_NAMES = frozenset(
     {
