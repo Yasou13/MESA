@@ -690,6 +690,7 @@ class MemoryDAO:
         "_reranker",
         "_rerank_depth",
         "_original_blob_lock",
+        "_reclaim_lock",
     )
 
     def __init__(
@@ -728,11 +729,40 @@ class MemoryDAO:
         self._reranker = reranker
         self._rerank_depth = rerank_depth
         self._original_blob_lock = asyncio.Lock()
+        self._reclaim_lock = asyncio.Lock()
 
     @property
     def original_blob_lock(self) -> asyncio.Lock:
         """Serialize original-blob attach and unlink against dedup races (D130)."""
         return self._original_blob_lock
+
+    @property
+    def reclaim_lock(self) -> asyncio.Lock:
+        """Serialize explicit physical reclaim operations (D130 b)."""
+        return self._reclaim_lock
+
+    async def list_v4_tenant_ids(self) -> list[str]:
+        """Return all registered tenant identifiers in sorted order."""
+        async with self._sql.connection() as db:
+            async with db.execute(
+                "SELECT tenant_id FROM tenants ORDER BY tenant_id"
+            ) as cursor:
+                return [str(row[0]) for row in await cursor.fetchall() if row[0]]
+
+    async def reclaim_storage(
+        self,
+        *,
+        rebuild_work_roots: tuple[Path, ...] = (),
+        acquire_writer_lock: bool = False,
+    ) -> dict[str, Any]:
+        """Run explicit physical reclaim under exclusive ownership (D130 b)."""
+        from mesa_storage.reclaim import run_physical_reclaim
+
+        return await run_physical_reclaim(
+            self,
+            rebuild_work_roots=rebuild_work_roots,
+            acquire_writer_lock=acquire_writer_lock,
+        )
 
     @property
     def catalog(self) -> CatalogRepositoryPort:
