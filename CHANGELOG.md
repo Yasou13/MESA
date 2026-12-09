@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Logical erasure (KVKK / D130):** `DELETE /v4/catalog/documents/{id}` now
+  erases all document-derived fields from live stores (text, titles, paths/URIs,
+  content/manifest hashes, validity dates, offsets/sizes, error fields, caller
+  idempotency keys, and unshared entity names/aliases/assertions/vectors), keeps
+  only an allowlisted tombstone (random internal ID, state, timestamps, acting
+  principal), fences every write path against a purged parent (including
+  source-chunk admission and `external_ref` backfill), rekeys upgraded verbatim
+  physical IDs, makes original-blob unlink durable and retryable with dedup-race
+  protection and startup orphan reconciliation, and reports unattributable
+  legacy rows instead of guessing.
+
 ### Fixed
 
 - `GET /v4/catalog/documents` now returns an empty list (`200 {"documents": []}`)
