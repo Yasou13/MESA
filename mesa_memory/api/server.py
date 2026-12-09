@@ -359,6 +359,7 @@ async def _runtime_lifespan(app: FastAPI, runtime: RuntimeProfileConfig):
     if runtime.profile is RuntimeProfile.COMBINED:
         await state.dao.recover_processing_raw_logs()
         await state.dao.recover_in_flight_projection_and_dispatch()
+        await state.dao.reconcile_orphan_originals()
         if runtime.embedding_enabled:
             await state.dao.requeue_skipped_vector_projections()
 

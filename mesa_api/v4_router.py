@@ -1591,7 +1591,14 @@ def create_v4_router(
             msg = str(exc)
             if any(
                 term in msg
-                for term in ("collides", "finalized", "immutable", "superseded", "belong")
+                for term in (
+                    "collides",
+                    "finalized",
+                    "immutable",
+                    "superseded",
+                    "belong",
+                    "purged",
+                )
             ):
                 raise HTTPException(status_code=409, detail=msg) from exc
             raise HTTPException(status_code=422, detail=msg) from exc
@@ -1628,6 +1635,7 @@ def create_v4_router(
                 tenant_id=tenant_id,
                 dataset_id=dataset_id,
                 document_id=document_id,
+                acting_principal_id=str(principal.principal_id),
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -2289,19 +2297,44 @@ def create_v4_router(
                         orig_stream, orig_filename, orig_content_type, orig_max_bytes = (
                             original_upload
                         )
-                        try:
-                            stored_original = await asyncio.to_thread(
-                                store_original_stream,
-                                dao.storage_root,
-                                orig_stream,
-                                max_bytes=orig_max_bytes,
-                            )
-                        except OriginalTooLargeError as exc:
-                            raise HTTPException(
-                                413,
-                                f"file exceeds original size limit ({config.original_max_mb} MB)",
-                            ) from exc
-                    try:
+                        async with dao.original_blob_lock:
+                            try:
+                                stored_original = await asyncio.to_thread(
+                                    store_original_stream,
+                                    dao.storage_root,
+                                    orig_stream,
+                                    max_bytes=orig_max_bytes,
+                                )
+                            except OriginalTooLargeError as exc:
+                                raise HTTPException(
+                                    413,
+                                    f"file exceeds original size limit ({config.original_max_mb} MB)",
+                                ) from exc
+                            try:
+                                revision = await dao.create_v4_revision(
+                                    **scope,
+                                    document_id=payload.document_id,
+                                    revision_id=revision_id,
+                                    revision_number=max(
+                                        (r["revision_number"] for r in revisions), default=0
+                                    )
+                                    + 1,
+                                    content_hash=content_hash,
+                                    supersedes_revision_id=supersedes_id,
+                                    chunking_plan=configured_plan,
+                                    source_locations=source_locations,
+                                    original_sha256=stored_original.sha256,
+                                    original_filename=orig_filename,
+                                    original_content_type=orig_content_type,
+                                    original_size_bytes=stored_original.size_bytes,
+                                )
+                            except Exception:
+                                if not stored_original.deduplicated:
+                                    delete_original(
+                                        dao.storage_root, stored_original.sha256
+                                    )
+                                raise
+                    else:
                         revision = await dao.create_v4_revision(
                             **scope,
                             document_id=payload.document_id,
@@ -2314,21 +2347,7 @@ def create_v4_router(
                             supersedes_revision_id=supersedes_id,
                             chunking_plan=configured_plan,
                             source_locations=source_locations,
-                            original_sha256=(
-                                stored_original.sha256 if stored_original else None
-                            ),
-                            original_filename=orig_filename if stored_original else None,
-                            original_content_type=(
-                                orig_content_type if stored_original else None
-                            ),
-                            original_size_bytes=(
-                                stored_original.size_bytes if stored_original else None
-                            ),
                         )
-                    except Exception:
-                        if stored_original is not None and not stored_original.deduplicated:
-                            delete_original(dao.storage_root, stored_original.sha256)
-                        raise
                 elif revision["status"] == "PENDING":
                     existing_pending_vf = str(revision.get("valid_from") or "")
                     if existing_pending_vf and existing_pending_vf != new_valid_from:

@@ -180,7 +180,7 @@ class CatalogRepository:
             raise CatalogIdentityNotFoundError(
                 f"unknown {kind} external identifier in tenant scope"
             )
-        if kind in {"document", "revision", "chunk"}:
+        if kind in {"document", "revision"}:
             physical_id = f"mesa-{kind}-{uuid.uuid4().hex}"
         else:
             physical_id = (

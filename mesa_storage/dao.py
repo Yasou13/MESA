@@ -48,7 +48,11 @@ from mesa_storage.legal_identity import (
     normalize_law_name,
     normalize_turkish,
 )
-from mesa_storage.originals import delete_original, original_path
+from mesa_storage.originals import (
+    delete_original,
+    original_path,
+    reconcile_orphan_originals_on_disk,
+)
 from mesa_storage.rebuild_health import RebuildHealthReader
 from mesa_storage.repositories.catalog import (
     CatalogIdentityNotFoundError,
@@ -685,6 +689,7 @@ class MemoryDAO:
         "_search_data_version",
         "_reranker",
         "_rerank_depth",
+        "_original_blob_lock",
     )
 
     def __init__(
@@ -722,6 +727,12 @@ class MemoryDAO:
         self._search_data_version: int | None = None
         self._reranker = reranker
         self._rerank_depth = rerank_depth
+        self._original_blob_lock = asyncio.Lock()
+
+    @property
+    def original_blob_lock(self) -> asyncio.Lock:
+        """Serialize original-blob attach and unlink against dedup races (D130)."""
+        return self._original_blob_lock
 
     @property
     def catalog(self) -> CatalogRepositoryPort:
@@ -904,12 +915,15 @@ class MemoryDAO:
                 or row["dataset_id"] != dataset_id
             ):
                 raise ValueError("document identity collides with another dataset")
+            if row["status"] == "PURGED":
+                raise ValueError("document is purged")
             if external_ref and row["external_ref"] not in (None, external_ref):
                 raise ValueError("document external_ref is immutable")
             if default_external_ref and not row["external_ref"]:
                 await db.execute(
                     "UPDATE documents SET external_ref = ? "
-                    "WHERE document_id = ? AND (external_ref IS NULL OR external_ref = '')",
+                    "WHERE document_id = ? AND status != 'PURGED' "
+                    "AND (external_ref IS NULL OR external_ref = '')",
                     (default_external_ref, document_id),
                 )
                 async with db.execute(
@@ -944,6 +958,7 @@ class MemoryDAO:
                 "JOIN v4_catalog_identities di ON di.tenant_id = d.tenant_id "
                 "AND di.kind = 'dataset' AND di.physical_id = d.dataset_id "
                 "WHERE d.tenant_id = ? AND d.dataset_id = ? "
+                "AND d.status != 'PURGED' "
                 "ORDER BY d.created_at, i.external_id",
                 (tenant_id, dataset_id),
             ) as cursor:
@@ -1002,8 +1017,7 @@ class MemoryDAO:
                     external_id=supersedes_revision_id,
                 )
             async with db.execute(
-                "SELECT tenant_id, dataset_id FROM documents WHERE document_id = ? "
-                "AND status != 'PURGED'",
+                "SELECT tenant_id, dataset_id, status FROM documents WHERE document_id = ?",
                 (document_id,),
             ) as cursor:
                 document = await cursor.fetchone()
@@ -1013,6 +1027,8 @@ class MemoryDAO:
                 or document["dataset_id"] != dataset_id
             ):
                 raise ValueError("document does not belong to dataset")
+            if document["status"] == "PURGED":
+                raise ValueError("document is purged")
             if supersedes_revision_id:
                 async with db.execute(
                     "SELECT document_id FROM document_revisions WHERE revision_id = ?",
@@ -1021,6 +1037,11 @@ class MemoryDAO:
                     predecessor = await cursor.fetchone()
                 if predecessor is None or predecessor[0] != document_id:
                     raise ValueError("superseded revision is outside document scope")
+            if original_sha256:
+                await db.execute(
+                    "DELETE FROM pending_original_deletes WHERE sha256 = ?",
+                    (original_sha256,),
+                )
             await db.execute(
                 "INSERT OR IGNORE INTO document_revisions "
                 "(revision_id, tenant_id, document_id, revision_number, content_hash, "
@@ -1104,6 +1125,7 @@ class MemoryDAO:
         include_temporal: bool = False,
     ) -> list[dict[str, Any]]:
         async with self._sql.connection() as db:
+            external_document_id = document_id
             dataset_id = await self._catalog.resolve_id_in_tx(
                 db, tenant_id=tenant_id, kind="dataset", external_id=dataset_id
             )
@@ -1112,16 +1134,16 @@ class MemoryDAO:
             )
             async with db.execute(
                 "SELECT r.revision_id AS _physical_revision_id, "
-                "ri.external_id AS revision_id, r.tenant_id, "
-                "di.external_id AS document_id, r.revision_number, "
+                "COALESCE(ri.external_id, r.revision_id) AS revision_id, r.tenant_id, "
+                "COALESCE(di.external_id, r.document_id) AS document_id, r.revision_number, "
                 "r.content_hash, r.declared_content_hash, r.manifest_hash, r.status, "
                 "r.supersedes_revision_id, r.created_at, r.chunking_plan, "
                 "r.source_locations_json "
                 "FROM document_revisions r JOIN documents d "
                 "ON d.document_id = r.document_id "
-                "JOIN v4_catalog_identities ri ON ri.tenant_id = r.tenant_id "
+                "LEFT JOIN v4_catalog_identities ri ON ri.tenant_id = r.tenant_id "
                 "AND ri.kind = 'revision' AND ri.physical_id = r.revision_id "
-                "JOIN v4_catalog_identities di ON di.tenant_id = r.tenant_id "
+                "LEFT JOIN v4_catalog_identities di ON di.tenant_id = r.tenant_id "
                 "AND di.kind = 'document' AND di.physical_id = r.document_id "
                 "WHERE r.tenant_id = ? AND d.dataset_id = ? AND r.document_id = ? "
                 "ORDER BY r.revision_number, r.revision_id",
@@ -1129,6 +1151,7 @@ class MemoryDAO:
             ) as cursor:
                 rows = [dict(row) for row in await cursor.fetchall()]
             for row in rows:
+                row["document_id"] = external_document_id
                 physical_rev_id = str(row.pop("_physical_revision_id"))
                 locations_json = row.pop("source_locations_json")
                 if not include_chunking_plan:
@@ -2008,12 +2031,14 @@ class MemoryDAO:
                 (document_id, tenant_id, dataset_id, external_ref, title),
             )
             async with db.execute(
-                "SELECT tenant_id, dataset_id FROM documents WHERE document_id = ?",
+                "SELECT tenant_id, dataset_id, status FROM documents WHERE document_id = ?",
                 (document_id,),
             ) as cursor:
                 document = await cursor.fetchone()
-            if document is None or tuple(document) != (tenant_id, dataset_id):
+            if document is None or (document[0], document[1]) != (tenant_id, dataset_id):
                 raise ValueError("document identity collides with another dataset")
+            if document[2] == "PURGED":
+                raise ValueError("document is purged")
             async with db.execute(
                 "SELECT * FROM document_revisions WHERE revision_id = ?",
                 (revision_id,),
@@ -2372,24 +2397,203 @@ class MemoryDAO:
             await db.commit()
         return cursor.rowcount == 1
 
+    async def invalidate_search_scope_cache(self) -> None:
+        """Drop all cached TEMP FTS tables and release the retained search connection."""
+        await self._sql.close_search_connection()
+        self._search_scope_cache.clear()
+        self._search_cache_db = None
+        self._search_data_version = None
+
+    async def delete_original_if_unreferenced(self, sha256: str) -> bool:
+        """Unlink an original blob under the blob lock only if no live revision references it."""
+        async with self._original_blob_lock:
+            async with self._sql.connection() as db:
+                async with db.execute(
+                    "SELECT 1 FROM document_revisions "
+                    "WHERE original_sha256 = ? AND UPPER(status) != 'PURGED' LIMIT 1",
+                    (sha256,),
+                ) as cursor:
+                    if await cursor.fetchone() is not None:
+                        return False
+            return delete_original(self.storage_root, sha256)
+
+    async def process_pending_original_deletes(self) -> dict[str, int]:
+        """Durably drain queued original-blob deletions under the blob lock (D130)."""
+        deleted = 0
+        skipped_referenced = 0
+        failed = 0
+        async with self._original_blob_lock:
+            async with self._sql.connection() as db:
+                async with db.execute(
+                    "SELECT sha256 FROM pending_original_deletes ORDER BY requested_at, sha256"
+                ) as cursor:
+                    pending = [str(row[0]) for row in await cursor.fetchall()]
+            for sha256 in pending:
+                async with self._sql.connection() as db:
+                    async with db.execute(
+                        "SELECT 1 FROM document_revisions "
+                        "WHERE original_sha256 = ? AND UPPER(status) != 'PURGED' LIMIT 1",
+                        (sha256,),
+                    ) as cursor:
+                        still_referenced = await cursor.fetchone() is not None
+                if still_referenced:
+                    async with self._sql.transaction() as db:
+                        await db.execute(
+                            "DELETE FROM pending_original_deletes WHERE sha256 = ?",
+                            (sha256,),
+                        )
+                        await db.commit()
+                    skipped_referenced += 1
+                    continue
+                try:
+                    delete_original(self.storage_root, sha256)
+                except Exception as exc:
+                    logger.warning(
+                        "ORIGINAL_BLOB_DELETE_FAILED | sha256=%s error=%s",
+                        sha256,
+                        type(exc).__name__,
+                    )
+                    async with self._sql.transaction() as db:
+                        await db.execute(
+                            "UPDATE pending_original_deletes "
+                            "SET attempt_count = attempt_count + 1, "
+                            "last_error_class = ?, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE sha256 = ?",
+                            (type(exc).__name__[:120], sha256),
+                        )
+                        await db.commit()
+                    failed += 1
+                else:
+                    async with self._sql.transaction() as db:
+                        await db.execute(
+                            "DELETE FROM pending_original_deletes WHERE sha256 = ?",
+                            (sha256,),
+                        )
+                        await db.commit()
+                    deleted += 1
+        return {
+            "deleted": deleted,
+            "skipped_referenced": skipped_referenced,
+            "failed": failed,
+        }
+
+    async def reconcile_orphan_originals(self) -> dict[str, int]:
+        """Reconcile stranded temp/promoted original files under the writer fence (D130)."""
+        if str(self._sql.db_path) == ":memory:":
+            return {
+                "removed_temp_files": 0,
+                "removed_orphan_blobs": 0,
+                "failed_deletes": 0,
+                "pending_deletes_remaining": 0,
+            }
+        async with self._original_blob_lock:
+            async with self._sql.connection() as db:
+                async with db.execute(
+                    "SELECT DISTINCT original_sha256 FROM document_revisions "
+                    "WHERE original_sha256 IS NOT NULL AND original_sha256 != '' "
+                    "AND UPPER(status) != 'PURGED'"
+                ) as cursor:
+                    referenced = {str(row[0]).strip().lower() for row in await cursor.fetchall()}
+            disk_report = await asyncio.to_thread(
+                reconcile_orphan_originals_on_disk, self.storage_root, referenced
+            )
+            async with self._sql.transaction() as db:
+                async with db.execute(
+                    "SELECT sha256 FROM pending_original_deletes"
+                ) as cursor:
+                    pending = [str(row[0]) for row in await cursor.fetchall()]
+                for sha256 in pending:
+                    if sha256.strip().lower() in referenced or not original_path(
+                        self.storage_root, sha256
+                    ).exists():
+                        await db.execute(
+                            "DELETE FROM pending_original_deletes WHERE sha256 = ?",
+                            (sha256,),
+                        )
+                async with db.execute(
+                    "SELECT COUNT(*) FROM pending_original_deletes"
+                ) as cursor:
+                    remaining_row = await cursor.fetchone()
+                await db.commit()
+        disk_report["pending_deletes_remaining"] = (
+            int(remaining_row[0]) if remaining_row else 0
+        )
+        return disk_report
+
+    @staticmethod
+    def _needs_tombstone_rekey(
+        kind: str,
+        physical_id: str,
+        tenant_id: str,
+        external_id: str | None,
+    ) -> bool:
+        if not re.fullmatch(rf"mesa-{kind}-[0-9a-f]{{32}}", physical_id):
+            return True
+        if external_id is not None:
+            legacy_uuid5 = (
+                f"mesa-{kind}-"
+                f"{uuid.uuid5(uuid.NAMESPACE_URL, f'mesa:catalog:{tenant_id}:{kind}:{external_id}').hex}"
+            )
+            if physical_id == legacy_uuid5:
+                return True
+        return False
+
+    @staticmethod
+    def _retained_purged_mutation_metadata(metadata_json: str | None) -> str:
+        allowed_audit_keys = frozenset(
+            {
+                "accepted",
+                "decisions",
+                "models",
+                "prompt_version",
+                "reason",
+                "route",
+                "route_reason",
+            }
+        )
+        try:
+            metadata = json.loads(metadata_json or "{}")
+        except (TypeError, ValueError):
+            return "{}"
+        if not isinstance(metadata, dict):
+            return "{}"
+        retained: dict[str, Any] = {}
+        audit = metadata.get("_mesa_tier3_audit")
+        if isinstance(audit, dict):
+            clean_audit = {
+                k: v for k, v in audit.items() if k in allowed_audit_keys
+            }
+            if isinstance(audit.get("justifications"), dict):
+                clean_audit["justifications"] = dict.fromkeys(
+                    audit["justifications"], ""
+                )
+            retained["_mesa_tier3_audit"] = clean_audit
+        return json.dumps(retained, sort_keys=True)
+
     async def purge_v4_document(
-        self, *, tenant_id: str, dataset_id: str, document_id: str
+        self,
+        *,
+        tenant_id: str,
+        dataset_id: str,
+        document_id: str,
+        acting_principal_id: str | None = None,
     ) -> dict[str, Any]:
-        """Purge one document by rolling back its source-owned pipeline runs and fencing pending mutations."""
+        """Purge one document with allowlisted tombstones, fenced writes, and durable blob cleanup (D130)."""
         external_document_id = document_id
         async with self._sql.transaction() as db:
             dataset_id = await self._catalog.resolve_id_in_tx(
                 db, tenant_id=tenant_id, kind="dataset", external_id=dataset_id
             )
-            document_id = await self._catalog.resolve_id_in_tx(
+            old_doc_id = await self._catalog.resolve_id_in_tx(
                 db, tenant_id=tenant_id, kind="document", external_id=document_id
             )
             async with db.execute(
-                "SELECT tenant_id FROM documents WHERE document_id = ? AND dataset_id = ?",
-                (document_id, dataset_id),
+                "SELECT tenant_id, dataset_id, status, created_at, purged_at, purged_by_principal_id "
+                "FROM documents WHERE document_id = ? AND dataset_id = ?",
+                (old_doc_id, dataset_id),
             ) as cursor:
-                document = await cursor.fetchone()
-            if document is None or document[0] != tenant_id:
+                doc_row = await cursor.fetchone()
+            if doc_row is None or doc_row["tenant_id"] != tenant_id:
                 raise ValueError("document does not belong to dataset scope")
 
             async with db.execute(
@@ -2403,7 +2607,7 @@ class MemoryDAO:
                 "WHERE dataset_id = ? AND document_id = ? "
                 "AND state NOT IN ('ROLLED_BACK', 'PURGED', 'REJECTED', 'CANCELLED')"
                 ") WHERE pipeline_run_id IS NOT NULL",
-                (dataset_id, document_id, dataset_id, document_id),
+                (dataset_id, old_doc_id, dataset_id, old_doc_id),
             ) as cursor:
                 pipeline_ids = [
                     str(row[0]) for row in await cursor.fetchall() if row[0]
@@ -2425,112 +2629,550 @@ class MemoryDAO:
                         f"INSERT INTO main.{dataset_fts}({dataset_fts}, rank) "
                         "VALUES('secure-delete', 1)"
                     )
+
             purged_mutation_ids = await self._purge_mutations_in_tx(
                 db,
                 where_sql="dataset_id = ? AND document_id = ?",
-                params=(dataset_id, document_id),
+                params=(dataset_id, old_doc_id),
             )
             if purged_mutation_ids:
                 placeholders = ",".join("?" for _ in purged_mutation_ids)
                 await db.execute(
-                    "UPDATE projection_outbox SET state = 'CANCELLED', claim_token = NULL, claimed_by = NULL, "
-                    "lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP "
+                    "UPDATE projection_outbox SET state = 'CANCELLED', claim_token = NULL, "
+                    "claimed_by = NULL, lease_expires_at = NULL, last_error_class = NULL, "
+                    "updated_at = CURRENT_TIMESTAMP "
                     f"WHERE mutation_id IN ({placeholders})",
                     purged_mutation_ids,
                 )
-            # Erase every admission, including already-terminal mutations.
-            # Cleanup uses artifact IDs/ownership, never these source payloads.
+                await db.execute(
+                    "UPDATE projection_attempts SET error_class = NULL "
+                    "WHERE projection_id IN ("
+                    f"SELECT projection_id FROM projection_outbox WHERE mutation_id IN ({placeholders})"
+                    ")",
+                    purged_mutation_ids,
+                )
+
+            hmac_key = await self._catalog.get_or_create_tombstone_hmac_key_in_tx(db)
+
+            # Inspect existing revisions, chunks and their catalog aliases.
             async with db.execute(
-                "SELECT mutation_id, raw_log_id, agent_id, metadata_json "
-                "FROM memory_mutations WHERE dataset_id = ? AND document_id = ?",
-                (dataset_id, document_id),
+                "SELECT external_id FROM v4_catalog_identities "
+                "WHERE tenant_id = ? AND kind = 'document' AND physical_id = ?",
+                (tenant_id, old_doc_id),
             ) as cursor:
-                admissions = await cursor.fetchall()
-            for admission in admissions:
-                metadata = json.loads(admission["metadata_json"] or "{}")
-                audit = metadata.get("_mesa_tier3_audit")
-                if isinstance(audit, dict) and isinstance(
-                    audit.get("justifications"), dict
+                doc_alias_row = await cursor.fetchone()
+            current_doc_ext = (
+                str(doc_alias_row[0]) if doc_alias_row is not None else external_document_id
+            )
+
+            async with db.execute(
+                "SELECT r.revision_id, r.revision_number, r.created_at, r.original_sha256, "
+                "ri.external_id AS ext_rev_id "
+                "FROM document_revisions r "
+                "LEFT JOIN v4_catalog_identities ri ON ri.tenant_id = r.tenant_id "
+                "AND ri.kind = 'revision' AND ri.physical_id = r.revision_id "
+                "WHERE r.document_id = ?",
+                (old_doc_id,),
+            ) as cursor:
+                old_revisions = [dict(row) for row in await cursor.fetchall()]
+
+            old_rev_ids = [str(r["revision_id"]) for r in old_revisions]
+            old_chunks: list[dict[str, Any]] = []
+            if old_rev_ids:
+                rev_marks = ",".join("?" for _ in old_rev_ids)
+                async with db.execute(
+                    "SELECT c.chunk_id, c.revision_id, c.ordinal, c.created_at, "
+                    "ci.external_id AS ext_chunk_id "
+                    "FROM source_chunks c "
+                    "LEFT JOIN v4_catalog_identities ci ON ci.tenant_id = c.tenant_id "
+                    "AND ci.kind = 'chunk' AND ci.physical_id = c.chunk_id "
+                    f"WHERE c.revision_id IN ({rev_marks})",
+                    old_rev_ids,
+                ) as cursor:
+                    old_chunks = [dict(row) for row in await cursor.fetchall()]
+
+            candidate_originals = sorted(
+                {
+                    str(r["original_sha256"])
+                    for r in old_revisions
+                    if r.get("original_sha256")
+                }
+            )
+
+            # Determine whether physical IDs need random rekeying (upgraded/legacy stores).
+            rekey_doc = self._needs_tombstone_rekey(
+                "document", old_doc_id, tenant_id, current_doc_ext
+            ) or any(
+                self._needs_tombstone_rekey(
+                    "revision", str(r["revision_id"]), tenant_id, r.get("ext_rev_id")
+                )
+                for r in old_revisions
+            )
+            new_doc_id = (
+                f"mesa-document-{uuid.uuid4().hex}" if rekey_doc else old_doc_id
+            )
+            rev_map: dict[str, str] = {}
+            for r in old_revisions:
+                old_rid = str(r["revision_id"])
+                if rekey_doc or self._needs_tombstone_rekey(
+                    "revision", old_rid, tenant_id, r.get("ext_rev_id")
                 ):
-                    # Validator justifications may quote the source text.
-                    audit["justifications"] = dict.fromkeys(audit["justifications"], "")
-                # Keep engine-owned identity/policy audit, dropping caller text
-                # and durable extracted facts (which include source spans).
-                retained_metadata = json.dumps(
-                    {
-                        key: value
-                        for key, value in metadata.items()
-                        if key.startswith("_mesa_")
-                        and key not in {"_mesa_v4_projection_triplets", "_mesa_legal_items"}
-                    },
-                    sort_keys=True,
+                    rev_map[old_rid] = f"mesa-revision-{uuid.uuid4().hex}"
+                else:
+                    rev_map[old_rid] = old_rid
+            chunk_map: dict[str, str] = {}
+            for c in old_chunks:
+                old_cid = str(c["chunk_id"])
+                old_rid = str(c["revision_id"])
+                if (
+                    rev_map.get(old_rid, old_rid) != old_rid
+                    or self._needs_tombstone_rekey(
+                        "chunk", old_cid, tenant_id, c.get("ext_chunk_id")
+                    )
+                ):
+                    chunk_map[old_cid] = f"mesa-chunk-{uuid.uuid4().hex}"
+                else:
+                    chunk_map[old_cid] = old_cid
+
+            # 1. Establish allowlisted tombstone rows for document, revisions, and chunks.
+            if rekey_doc:
+                await db.execute(
+                    "INSERT INTO documents "
+                    "(document_id, tenant_id, dataset_id, external_ref, title, status, "
+                    "created_at, purged_at, purged_by_principal_id) "
+                    "VALUES (?, ?, ?, NULL, '', 'PURGED', ?, CURRENT_TIMESTAMP, ?)",
+                    (
+                        new_doc_id,
+                        tenant_id,
+                        dataset_id,
+                        doc_row["created_at"],
+                        acting_principal_id or doc_row["purged_by_principal_id"],
+                    ),
+                )
+            else:
+                await db.execute(
+                    "UPDATE documents SET status = 'PURGED', title = '', external_ref = NULL, "
+                    "purged_at = COALESCE(purged_at, CURRENT_TIMESTAMP), "
+                    "purged_by_principal_id = COALESCE(purged_by_principal_id, ?) "
+                    "WHERE document_id = ?",
+                    (acting_principal_id, old_doc_id),
+                )
+
+            rekeyed_rev_old_ids: list[str] = []
+            for r in old_revisions:
+                old_rid = str(r["revision_id"])
+                new_rid = rev_map[old_rid]
+                if new_rid != old_rid:
+                    rekeyed_rev_old_ids.append(old_rid)
+                    await db.execute(
+                        "INSERT INTO document_revisions "
+                        "(revision_id, tenant_id, document_id, revision_number, content_hash, "
+                        "status, supersedes_revision_id, created_at, manifest_hash, "
+                        "manifest_frozen_at, declared_content_hash, chunking_plan, "
+                        "source_locations_json, original_sha256, original_filename, "
+                        "original_content_type, original_size_bytes) "
+                        "VALUES (?, ?, ?, ?, NULL, 'PURGED', NULL, ?, '', NULL, NULL, NULL, "
+                        "NULL, NULL, NULL, NULL, NULL)",
+                        (
+                            new_rid,
+                            tenant_id,
+                            new_doc_id,
+                            r["revision_number"],
+                            r["created_at"],
+                        ),
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE document_revisions SET status = 'PURGED', "
+                        "content_hash = NULL, declared_content_hash = NULL, "
+                        "manifest_hash = '', manifest_frozen_at = NULL, "
+                        "supersedes_revision_id = NULL, chunking_plan = NULL, "
+                        "source_locations_json = NULL, original_sha256 = NULL, "
+                        "original_filename = NULL, original_content_type = NULL, "
+                        "original_size_bytes = NULL WHERE revision_id = ?",
+                        (old_rid,),
+                    )
+
+            for c in old_chunks:
+                old_cid = str(c["chunk_id"])
+                new_cid = chunk_map[old_cid]
+                new_rid = rev_map.get(str(c["revision_id"]), str(c["revision_id"]))
+                if new_cid != old_cid:
+                    # source_chunks has no inbound foreign keys, so remove the old row
+                    # first to avoid UNIQUE(revision_id, ordinal) collisions when the
+                    # parent revision kept its existing random ID.
+                    await db.execute(
+                        "DELETE FROM source_chunks WHERE chunk_id = ?",
+                        (old_cid,),
+                    )
+                    await db.execute(
+                        "INSERT INTO source_chunks "
+                        "(chunk_id, tenant_id, dataset_id, revision_id, ordinal, "
+                        "content_payload, content_hash, source_ref, created_at, "
+                        "char_start, char_end) "
+                        "VALUES (?, ?, ?, ?, ?, '', '', '', ?, 0, 0)",
+                        (
+                            new_cid,
+                            tenant_id,
+                            dataset_id,
+                            new_rid,
+                            c["ordinal"],
+                            c["created_at"],
+                        ),
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE source_chunks SET content_payload = '', content_hash = '', "
+                        "source_ref = '', char_start = 0, char_end = 0 WHERE chunk_id = ?",
+                        (old_cid,),
+                    )
+
+            # 2. Erase revision/chunk catalog aliases and fence document alias with keyed HMAC.
+            if old_rev_ids:
+                rev_marks = ",".join("?" for _ in old_rev_ids)
+                await db.execute(
+                    "DELETE FROM v4_catalog_identities "
+                    f"WHERE tenant_id = ? AND kind = 'revision' AND physical_id IN ({rev_marks})",
+                    (tenant_id, *old_rev_ids),
+                )
+            old_chunk_ids = [str(c["chunk_id"]) for c in old_chunks]
+            if old_chunk_ids:
+                chunk_marks = ",".join("?" for _ in old_chunk_ids)
+                await db.execute(
+                    "DELETE FROM v4_catalog_identities "
+                    f"WHERE tenant_id = ? AND kind = 'chunk' AND physical_id IN ({chunk_marks})",
+                    (tenant_id, *old_chunk_ids),
+                )
+            fenced_doc_ext = self._catalog.purged_document_external_id(
+                hmac_key, tenant_id=tenant_id, external_id=current_doc_ext
+            )
+            await db.execute(
+                "DELETE FROM v4_catalog_identities "
+                "WHERE tenant_id = ? AND kind = 'document' AND physical_id = ?",
+                (tenant_id, old_doc_id),
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO v4_catalog_identities "
+                "(tenant_id, kind, external_id, physical_id) VALUES (?, 'document', ?, ?)",
+                (tenant_id, fenced_doc_ext, new_doc_id),
+            )
+
+            # 3. Erase every admission, raw log, dispatch receipt/size/error, idempotency receipt, and pipeline event.
+            async with db.execute(
+                "SELECT mutation_id, raw_log_id, agent_id, revision_id, chunk_id, "
+                "pipeline_run_id, metadata_json "
+                "FROM memory_mutations WHERE dataset_id = ? AND document_id = ?",
+                (dataset_id, old_doc_id),
+            ) as cursor:
+                admissions = [dict(row) for row in await cursor.fetchall()]
+
+            all_mutation_ids = [str(a["mutation_id"]) for a in admissions]
+            all_pipeline_run_ids = sorted(
+                {str(a["pipeline_run_id"]) for a in admissions if a.get("pipeline_run_id")}
+            )
+            raw_log_payload = json.dumps(
+                {
+                    "dataset_id": dataset_id,
+                    "document_id": new_doc_id,
+                    "purged": True,
+                    "tenant_id": tenant_id,
+                },
+                sort_keys=True,
+            )
+            for admission in admissions:
+                retained_metadata = self._retained_purged_mutation_metadata(
+                    admission["metadata_json"]
+                )
+                mapped_rev_id = (
+                    rev_map.get(str(admission["revision_id"]), str(admission["revision_id"]))
+                    if admission["revision_id"] is not None
+                    else None
+                )
+                mapped_chunk_id = (
+                    chunk_map.get(str(admission["chunk_id"]), str(admission["chunk_id"]))
+                    if admission["chunk_id"] is not None
+                    else None
+                )
+                if admission["raw_log_id"] is not None:
+                    await db.execute(
+                        "UPDATE raw_logs SET payload = ?, status = 'PURGED', last_error = NULL "
+                        "WHERE id = ? AND agent_id = ?",
+                        (raw_log_payload, admission["raw_log_id"], admission["agent_id"]),
+                    )
+                    await db.execute(
+                        "UPDATE dispatch_queue SET payload_bytes = 0, last_error_class = NULL "
+                        "WHERE payload_reference = ? AND agent_id = ?",
+                        (admission["raw_log_id"], admission["agent_id"]),
+                    )
+                    await db.execute(
+                        "UPDATE dispatch_journal SET last_error = NULL "
+                        "WHERE source_record_id = ? AND agent_id = ?",
+                        (admission["raw_log_id"], admission["agent_id"]),
+                    )
+                await db.execute(
+                    "UPDATE memory_mutations SET document_id = ?, revision_id = ?, "
+                    "chunk_id = ?, content_payload = '', evidence_span = '', "
+                    "source_ref = '', failure_class = NULL, metadata_json = ? "
+                    "WHERE mutation_id = ?",
+                    (
+                        new_doc_id,
+                        mapped_rev_id,
+                        mapped_chunk_id,
+                        retained_metadata,
+                        admission["mutation_id"],
+                    ),
+                )
+
+            if all_mutation_ids:
+                mut_marks = ",".join("?" for _ in all_mutation_ids)
+                async with db.execute(
+                    "SELECT tenant_id, agent_id, dataset_id, operation_type, idempotency_key "
+                    f"FROM v4_idempotency_receipts WHERE mutation_id IN ({mut_marks})",
+                    all_mutation_ids,
+                ) as cursor:
+                    receipts = [dict(row) for row in await cursor.fetchall()]
+                for rec in receipts:
+                    fenced_idem = self._catalog.purged_idempotency_key(
+                        hmac_key,
+                        tenant_id=str(rec["tenant_id"]),
+                        agent_id=str(rec["agent_id"]),
+                        dataset_id=str(rec["dataset_id"]),
+                        operation_type=str(rec["operation_type"]),
+                        idempotency_key=str(rec["idempotency_key"]),
+                    )
+                    await db.execute(
+                        "DELETE FROM v4_idempotency_receipts "
+                        "WHERE tenant_id = ? AND agent_id = ? AND dataset_id = ? "
+                        "AND operation_type = ? AND idempotency_key = ?",
+                        (
+                            rec["tenant_id"],
+                            rec["agent_id"],
+                            rec["dataset_id"],
+                            rec["operation_type"],
+                            rec["idempotency_key"],
+                        ),
+                    )
+                    await db.execute(
+                        "INSERT OR REPLACE INTO v4_idempotency_receipts "
+                        "(tenant_id, agent_id, dataset_id, operation_type, idempotency_key, "
+                        "payload_hash, state, mutation_id, response_json, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, '', 'PURGED', NULL, NULL, CURRENT_TIMESTAMP)",
+                        (
+                            rec["tenant_id"],
+                            rec["agent_id"],
+                            rec["dataset_id"],
+                            rec["operation_type"],
+                            fenced_idem,
+                        ),
+                    )
+                await db.execute(
+                    "UPDATE memory_artifacts SET metadata_json = '{}' "
+                    f"WHERE mutation_id IN ({mut_marks})",
+                    all_mutation_ids,
+                )
+
+            if all_pipeline_run_ids:
+                run_marks = ",".join("?" for _ in all_pipeline_run_ids)
+                await db.execute(
+                    f"UPDATE pipeline_run_events SET detail_json = '{{}}' "
+                    f"WHERE pipeline_run_id IN ({run_marks})",
+                    all_pipeline_run_ids,
                 )
                 await db.execute(
-                    "UPDATE raw_logs SET payload = json_set(payload, "
-                    "'$.content', '', '$.evidence_span', '', '$.metadata', json(?)) "
-                    "WHERE id = ? AND agent_id = ?",
-                    (retained_metadata, admission["raw_log_id"], admission["agent_id"]),
+                    f"UPDATE pipeline_runs SET failure_class = NULL "
+                    f"WHERE pipeline_run_id IN ({run_marks})",
+                    all_pipeline_run_ids,
                 )
-                await db.execute(
-                    "UPDATE memory_mutations SET content_payload = '', evidence_span = '', "
-                    "metadata_json = ? WHERE mutation_id = ?",
-                    (retained_metadata, admission["mutation_id"]),
-                )
+
+            # 4. Scrub unshared artifact registry metadata; keep shared owners intact.
             await db.execute(
-                "UPDATE pipeline_run_events SET detail_json = json_set(detail_json, "
-                "'$.tier3.justifications', json('{}')) "
-                "WHERE json_type(detail_json, '$.tier3.justifications') IS NOT NULL "
-                "AND pipeline_run_id IN (SELECT pipeline_run_id FROM memory_mutations "
-                "WHERE dataset_id = ? AND document_id = ?)",
-                (dataset_id, document_id),
-            )
-            await db.execute(
-                "UPDATE source_chunks SET content_payload = '' WHERE revision_id IN "
-                "(SELECT revision_id FROM document_revisions WHERE document_id = ?)",
-                (document_id,),
-            )
-            await db.execute(
-                "UPDATE artifact_sources SET evidence_span = '' "
-                "WHERE dataset_id = ? AND document_id = ?",
-                (dataset_id, document_id),
-            )
-            await db.execute(
-                "UPDATE memory_artifacts SET metadata_json = json_remove(metadata_json, "
-                "'$.fact_text', '$.source_span', '$.predicate', '$.entity_name', '$.supersedes') "
-                "WHERE mutation_id IN (SELECT mutation_id FROM memory_mutations "
-                "WHERE dataset_id = ? AND document_id = ?)",
-                (dataset_id, document_id),
-            )
-            await db.execute(
-                "UPDATE artifact_registry SET metadata_json = json_remove(metadata_json, "
-                "'$.fact_text', '$.source_span', '$.predicate', '$.entity_name', '$.supersedes') "
+                "UPDATE artifact_registry SET metadata_json = '{}' "
                 "WHERE EXISTS (SELECT 1 FROM artifact_sources own "
                 "WHERE own.registry_id = artifact_registry.registry_id "
                 "AND own.dataset_id = ? AND own.document_id = ?) "
                 "AND NOT EXISTS (SELECT 1 FROM artifact_sources other "
                 "WHERE other.registry_id = artifact_registry.registry_id "
                 "AND other.state = 'ACTIVE' AND other.document_id IS NOT ?)",
-                (dataset_id, document_id, document_id),
+                (dataset_id, old_doc_id, old_doc_id),
             )
+
+            # 5. Transfer provenance of any shared assertion whose row still cites the erased document.
             async with db.execute(
-                "SELECT DISTINCT original_sha256 FROM document_revisions "
-                "WHERE document_id = ? AND original_sha256 IS NOT NULL "
-                "AND original_sha256 != ''",
-                (document_id,),
+                "SELECT assertion_id FROM v4_assertions "
+                "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                "AND EXISTS (SELECT 1 FROM artifact_registry r "
+                "JOIN artifact_sources s ON s.registry_id = r.registry_id "
+                "WHERE r.tenant_id = v4_assertions.tenant_id "
+                "AND r.store_name = 'SQL' AND r.artifact_kind = 'ASSERTION' "
+                "AND r.physical_artifact_id = v4_assertions.assertion_id "
+                "AND s.state = 'ACTIVE' AND s.document_id IS NOT ?)",
+                (tenant_id, dataset_id, old_doc_id, old_doc_id),
             ) as cursor:
-                candidate_originals = [str(row[0]) for row in await cursor.fetchall()]
-            await db.execute(
-                "UPDATE documents SET status = 'PURGED', title = '' WHERE document_id = ?",
-                (document_id,),
-            )
-            await db.execute(
-                "UPDATE document_revisions SET status = 'PURGED', "
-                "source_locations_json = NULL, original_sha256 = NULL, "
-                "original_filename = NULL, original_content_type = NULL, "
-                "original_size_bytes = NULL WHERE document_id = ?",
-                (document_id,),
-            )
-            unreferenced_originals: list[str] = []
+                shared_assertion_ids = [str(row[0]) for row in await cursor.fetchall()]
+            for shared_aid in shared_assertion_ids:
+                async with db.execute(
+                    "SELECT s.document_id, s.revision_id, s.chunk_id, s.source_ref "
+                    "FROM artifact_registry r "
+                    "JOIN artifact_sources s ON s.registry_id = r.registry_id "
+                    "WHERE r.tenant_id = ? AND r.store_name = 'SQL' "
+                    "AND r.artifact_kind = 'ASSERTION' AND r.physical_artifact_id = ? "
+                    "AND s.state = 'ACTIVE' AND s.document_id IS NOT ? "
+                    "ORDER BY s.created_at, s.source_ownership_id LIMIT 1",
+                    (tenant_id, shared_aid, old_doc_id),
+                ) as cursor:
+                    survivor_src = await cursor.fetchone()
+                if survivor_src is not None and survivor_src["document_id"] is not None:
+                    await db.execute(
+                        "UPDATE v4_assertions SET document_id = ?, "
+                        "revision_id = COALESCE(?, revision_id), "
+                        "chunk_id = COALESCE(?, chunk_id), "
+                        "source_ref = ? WHERE assertion_id = ?",
+                        (
+                            survivor_src["document_id"],
+                            survivor_src["revision_id"],
+                            survivor_src["chunk_id"],
+                            survivor_src["source_ref"] or "",
+                            shared_aid,
+                        ),
+                    )
+
+            # 6. Synchronously scrub exclusively-owned entities (and their aliases/external IDs)
+            #    BEFORE updating unshared assertions so FTS update triggers copy empty entity names.
+            async with db.execute(
+                "SELECT DISTINCT entity_id FROM ("
+                "  SELECT subject_id AS entity_id FROM v4_assertions "
+                "  WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                "  UNION "
+                "  SELECT object_entity_id AS entity_id FROM v4_assertions "
+                "  WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                "  AND object_entity_id IS NOT NULL "
+                "  UNION "
+                "  SELECT r.physical_artifact_id AS entity_id FROM artifact_registry r "
+                "  JOIN artifact_sources s ON s.registry_id = r.registry_id "
+                "  WHERE r.tenant_id = ? AND r.store_name = 'SQL' AND r.artifact_kind = 'ENTITY' "
+                "  AND s.dataset_id = ? AND s.document_id = ?"
+                ") cand "
+                "WHERE cand.entity_id IS NOT NULL "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM artifact_registry r2 "
+                "  JOIN artifact_sources s2 ON s2.registry_id = r2.registry_id "
+                "  WHERE r2.tenant_id = ? AND r2.store_name = 'SQL' AND r2.artifact_kind = 'ENTITY' "
+                "  AND r2.physical_artifact_id = cand.entity_id "
+                "  AND s2.state = 'ACTIVE' AND s2.document_id IS NOT ?"
+                ") "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM v4_assertions a2 "
+                "  WHERE a2.tenant_id = ? AND a2.status = 'ACTIVE' "
+                "  AND (a2.subject_id = cand.entity_id OR a2.object_entity_id = cand.entity_id) "
+                "  AND a2.document_id IS NOT ?"
+                ")",
+                (
+                    tenant_id,
+                    dataset_id,
+                    old_doc_id,
+                    tenant_id,
+                    dataset_id,
+                    old_doc_id,
+                    tenant_id,
+                    dataset_id,
+                    old_doc_id,
+                    tenant_id,
+                    old_doc_id,
+                    tenant_id,
+                    old_doc_id,
+                ),
+            ) as cursor:
+                exclusive_entity_ids = [str(row[0]) for row in await cursor.fetchall()]
+            if exclusive_entity_ids:
+                ent_marks = ",".join("?" for _ in exclusive_entity_ids)
+                await db.execute(
+                    f"DELETE FROM entity_aliases WHERE entity_id IN ({ent_marks})",
+                    exclusive_entity_ids,
+                )
+                await db.execute(
+                    f"DELETE FROM entity_external_ids WHERE entity_id IN ({ent_marks})",
+                    exclusive_entity_ids,
+                )
+                await db.execute(
+                    "UPDATE v4_entities SET status = 'RETRACTED', canonical_name = '', "
+                    "normalized_name = '', ontology_uri = NULL, identity_key = entity_id, "
+                    "updated_at = CURRENT_TIMESTAMP "
+                    f"WHERE entity_id IN ({ent_marks})",
+                    exclusive_entity_ids,
+                )
+
+            # 7. Scrub all unshared v4_assertions (all remaining rows with document_id = old_doc_id).
+            async with db.execute(
+                "SELECT assertion_id, revision_id, chunk_id FROM v4_assertions "
+                "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ?",
+                (tenant_id, dataset_id, old_doc_id),
+            ) as cursor:
+                unshared_assertions = [dict(row) for row in await cursor.fetchall()]
+            for a_row in unshared_assertions:
+                await db.execute(
+                    "UPDATE v4_assertions SET status = 'RETRACTED', document_id = ?, "
+                    "revision_id = ?, chunk_id = ?, evidence_span = '', predicate = '', "
+                    "literal_value = CASE WHEN literal_value IS NULL THEN NULL ELSE '' END, "
+                    "source_ref = '', jurisdiction = '', authority_level = '', "
+                    "valid_from = '', valid_to = '', observed_at = '', "
+                    "law_id = '', statute_code = '', article_id = '', paragraph_id = '', "
+                    "clause_id = '', legal_version_id = '', legal_identity_source = '' "
+                    "WHERE assertion_id = ?",
+                    (
+                        new_doc_id,
+                        rev_map.get(str(a_row["revision_id"]), str(a_row["revision_id"])),
+                        chunk_map.get(str(a_row["chunk_id"]), str(a_row["chunk_id"])),
+                        a_row["assertion_id"],
+                    ),
+                )
+
+            if has_dataset_fts:
+                await db.execute(
+                    f"DELETE FROM main.{dataset_fts} WHERE rowid IN ("
+                    "SELECT rowid FROM v4_assertions "
+                    "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
+                    "AND status != 'ACTIVE')",
+                    (tenant_id, dataset_id, new_doc_id),
+                )
+
+            # 8. Scrub artifact_sources for the erased document and rekey provenance pointers.
+            async with db.execute(
+                "SELECT source_ownership_id, revision_id, chunk_id FROM artifact_sources "
+                "WHERE dataset_id = ? AND document_id = ?",
+                (dataset_id, old_doc_id),
+            ) as cursor:
+                owned_sources = [dict(row) for row in await cursor.fetchall()]
+            for src in owned_sources:
+                await db.execute(
+                    "UPDATE artifact_sources SET document_id = ?, revision_id = ?, "
+                    "chunk_id = ?, source_ref = '', evidence_span = '' "
+                    "WHERE source_ownership_id = ?",
+                    (
+                        new_doc_id,
+                        rev_map.get(str(src["revision_id"]), str(src["revision_id"]))
+                        if src["revision_id"] is not None
+                        else None,
+                        chunk_map.get(str(src["chunk_id"]), str(src["chunk_id"]))
+                        if src["chunk_id"] is not None
+                        else None,
+                        src["source_ownership_id"],
+                    ),
+                )
+
+            # 9. Remove replaced legacy physical rows now that all references point to random tombstones.
+            if rekeyed_rev_old_ids:
+                r_marks = ",".join("?" for _ in rekeyed_rev_old_ids)
+                await db.execute(
+                    f"DELETE FROM document_revisions WHERE revision_id IN ({r_marks})",
+                    rekeyed_rev_old_ids,
+                )
+            if rekey_doc:
+                await db.execute(
+                    "DELETE FROM documents WHERE document_id = ?",
+                    (old_doc_id,),
+                )
+
+            # 10. Record durable pending original-blob deletes in the same transaction.
             for orig_sha in candidate_originals:
                 async with db.execute(
                     "SELECT 1 FROM document_revisions "
@@ -2538,28 +3180,38 @@ class MemoryDAO:
                     (orig_sha,),
                 ) as cursor:
                     if await cursor.fetchone() is None:
-                        unreferenced_originals.append(orig_sha)
-            await db.execute(
-                "UPDATE v4_assertions SET status = 'RETRACTED', evidence_span = '', "
-                "predicate = '', literal_value = CASE WHEN literal_value IS NULL "
-                "THEN NULL ELSE '' END, jurisdiction = '', authority_level = '' "
-                "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
-                "AND NOT EXISTS (SELECT 1 FROM artifact_registry r "
-                "JOIN artifact_sources s ON s.registry_id = r.registry_id "
-                "WHERE r.tenant_id = v4_assertions.tenant_id "
-                "AND r.store_name = 'SQL' AND r.artifact_kind = 'ASSERTION' "
-                "AND r.physical_artifact_id = v4_assertions.assertion_id "
-                "AND s.state = 'ACTIVE' AND s.document_id IS NOT ?)",
-                (tenant_id, dataset_id, document_id, document_id),
-            )
-            if has_dataset_fts:
-                await db.execute(
-                    f"DELETE FROM main.{dataset_fts} WHERE rowid IN ("
-                    "SELECT rowid FROM v4_assertions "
-                    "WHERE tenant_id = ? AND dataset_id = ? AND document_id = ? "
-                    "AND status != 'ACTIVE')",
-                    (tenant_id, dataset_id, document_id),
-                )
+                        await db.execute(
+                            "INSERT OR IGNORE INTO pending_original_deletes (sha256) VALUES (?)",
+                            (orig_sha,),
+                        )
+
+            # 11. Report unattributable legacy rows (upgraded stores); never guess by free text.
+            async with db.execute(
+                "SELECT COUNT(*) FROM artifact_sources s "
+                "JOIN artifact_registry r ON r.registry_id = s.registry_id "
+                "WHERE r.tenant_id = ? AND s.state = 'ACTIVE' "
+                "AND (s.dataset_id IS NULL OR s.document_id IS NULL)",
+                (tenant_id,),
+            ) as cursor:
+                unattr_sources = int((await cursor.fetchone())[0])
+            async with db.execute(
+                "SELECT COUNT(*) FROM memory_mutations "
+                "WHERE tenant_id = ? AND state != 'PURGED' "
+                "AND (dataset_id IS NULL OR document_id IS NULL)",
+                (tenant_id,),
+            ) as cursor:
+                unattr_mutations = int((await cursor.fetchone())[0])
+            async with db.execute(
+                "SELECT COUNT(*) FROM artifact_registry r "
+                "WHERE r.tenant_id = ? AND r.state = 'ACTIVE' "
+                "AND r.dataset_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM artifact_sources s "
+                "WHERE s.registry_id = r.registry_id "
+                "AND s.dataset_id IS NOT NULL AND s.document_id IS NOT NULL)",
+                (tenant_id,),
+            ) as cursor:
+                unattr_registry = int((await cursor.fetchone())[0])
+
             if sqlite3.sqlite_version_info < (3, 46, 1):
                 # ponytail: full index work on old SQLite; upgrade for secure-delete.
                 for fts_table in ("v4_assertions_fts", "v4_entities_fts"):
@@ -2572,15 +3224,8 @@ class MemoryDAO:
                     )
             await db.commit()
 
-        for orig_sha in unreferenced_originals:
-            try:
-                delete_original(self.storage_root, orig_sha)
-            except Exception as exc:
-                logger.warning(
-                    "ORIGINAL_BLOB_DELETE_FAILED | sha256=%s error=%s",
-                    orig_sha,
-                    type(exc).__name__,
-                )
+        await self.invalidate_search_scope_cache()
+        await self.process_pending_original_deletes()
 
         outcomes = []
         rollback_errors: list[Exception] = []
@@ -2597,8 +3242,14 @@ class MemoryDAO:
         await self._sql.checkpoint("TRUNCATE")
         return {
             "document_id": external_document_id,
+            "tombstone_id": new_doc_id,
             "pipeline_runs": outcomes,
             "state": "PURGED",
+            "unattributable_legacy_records": {
+                "artifact_sources": unattr_sources,
+                "memory_mutations": unattr_mutations,
+                "artifact_registry": unattr_registry,
+            },
         }
 
     @staticmethod
@@ -3126,6 +3777,25 @@ class MemoryDAO:
                     external_id=dataset_id,
                 )
                 if idempotency_key is not None:
+                    hmac_key = await self._catalog.get_tombstone_hmac_key_in_tx(db)
+                    if hmac_key is not None:
+                        fenced_idem = self._catalog.purged_idempotency_key(
+                            hmac_key,
+                            tenant_id=tenant_id,
+                            agent_id=agent_id,
+                            dataset_id=dataset_id,
+                            operation_type="INSERT",
+                            idempotency_key=idempotency_key,
+                        )
+                        async with db.execute(
+                            "SELECT state FROM v4_idempotency_receipts "
+                            "WHERE tenant_id = ? AND agent_id = ? AND dataset_id = ? "
+                            "AND operation_type = 'INSERT' AND idempotency_key = ?",
+                            (tenant_id, agent_id, dataset_id, fenced_idem),
+                        ) as cursor:
+                            purged_receipt = await cursor.fetchone()
+                        if purged_receipt is not None:
+                            raise ValueError("document is purged")
                     insert_cursor = await db.execute(
                         "INSERT OR IGNORE INTO v4_idempotency_receipts "
                         "(tenant_id, agent_id, dataset_id, operation_type, idempotency_key, payload_hash, state) "
@@ -3150,6 +3820,8 @@ class MemoryDAO:
                     ):  # pragma: no cover - INSERT OR IGNORE guarantees it
                         raise RuntimeError("V4 idempotency reservation did not persist")
                     receipt_data = dict(receipt)
+                    if receipt_data["state"] == "PURGED":
+                        raise ValueError("document is purged")
                     if receipt_data["payload_hash"] != payload_hash:
                         raise ValueError("idempotency_key payload mismatch")
                     if insert_cursor.rowcount != 1:
@@ -4986,7 +5658,8 @@ class MemoryDAO:
         async with self._sql.transaction() as db:
             async with db.execute(
                 "SELECT metadata_json FROM memory_mutations "
-                "WHERE mutation_id = ? AND agent_id = ?",
+                "WHERE mutation_id = ? AND agent_id = ? "
+                "AND state NOT IN ('PURGED', 'ROLLED_BACK', 'CANCELLED', 'REJECTED')",
                 (mutation_id, agent_id),
             ) as cursor:
                 row = await cursor.fetchone()
@@ -4999,7 +5672,8 @@ class MemoryDAO:
             metadata["_mesa_tier3_audit"] = audit
             cursor = await db.execute(
                 "UPDATE memory_mutations SET metadata_json = ?, updated_at = CURRENT_TIMESTAMP "
-                "WHERE mutation_id = ? AND agent_id = ?",
+                "WHERE mutation_id = ? AND agent_id = ? "
+                "AND state NOT IN ('PURGED', 'ROLLED_BACK', 'CANCELLED', 'REJECTED')",
                 (json.dumps(metadata, sort_keys=True), mutation_id, agent_id),
             )
             await db.commit()
@@ -5982,7 +6656,9 @@ class MemoryDAO:
                 "FROM artifact_cleanup_outbox c "
                 "JOIN artifact_registry r ON r.registry_id = c.registry_id "
                 "JOIN pipeline_runs p ON p.pipeline_run_id = c.pipeline_run_id "
-                f"WHERE c.cleanup_id IN ({placeholders})",
+                f"WHERE c.cleanup_id IN ({placeholders}) "
+                "ORDER BY CASE r.artifact_kind WHEN 'ASSERTION' THEN 0 "
+                "WHEN 'ENTITY_VECTOR' THEN 1 ELSE 2 END, c.created_at, c.cleanup_id",
                 claimed,
             ) as cursor:
                 rows = [dict(row) for row in await cursor.fetchall()]
@@ -6013,6 +6689,12 @@ class MemoryDAO:
         elif store == "SQL":
             async with self._sql.transaction() as db:
                 touched_dataset_fts: str | None = None
+                if sqlite3.sqlite_version_info >= (3, 46, 1):
+                    for fts_table in ("v4_assertions_fts", "v4_entities_fts"):
+                        await db.execute(
+                            f"INSERT INTO {fts_table}({fts_table}, rank) "
+                            "VALUES('secure-delete', 1)"
+                        )
                 if kind == "ASSERTION":
                     async with db.execute(
                         "SELECT rowid, tenant_id, dataset_id FROM v4_assertions "
@@ -6045,6 +6727,23 @@ class MemoryDAO:
                         (artifact_id,),
                     )
                 elif kind == "ENTITY":
+                    async with db.execute(
+                        "SELECT COUNT(*), "
+                        "COALESCE(SUM(CASE WHEN status != 'RETRACTED' THEN 1 ELSE 0 END), 0) "
+                        "FROM v4_assertions "
+                        "WHERE subject_id = ? OR object_entity_id = ?",
+                        (artifact_id, artifact_id),
+                    ) as cursor:
+                        ref_row = await cursor.fetchone()
+                    total_refs = int(ref_row[0]) if ref_row else 0
+                    active_refs = int(ref_row[1]) if ref_row else 0
+                    if active_refs > 0:
+                        await db.commit()
+                        return
+                    if total_refs > 0:
+                        raise RuntimeError(
+                            "entity cleanup deferred until retracted assertion cleanup completes"
+                        )
                     await db.execute(
                         "DELETE FROM entity_aliases WHERE entity_id = ?",
                         (artifact_id,),
@@ -6054,10 +6753,8 @@ class MemoryDAO:
                         (artifact_id,),
                     )
                     await db.execute(
-                        "DELETE FROM v4_entities WHERE entity_id = ? "
-                        "AND NOT EXISTS (SELECT 1 FROM v4_assertions "
-                        "WHERE subject_id = ? OR object_entity_id = ?)",
-                        (artifact_id, artifact_id, artifact_id),
+                        "DELETE FROM v4_entities WHERE entity_id = ?",
+                        (artifact_id,),
                     )
                 if sqlite3.sqlite_version_info < (3, 46, 1):
                     # Cleanup can remove entity text after the purge transaction.

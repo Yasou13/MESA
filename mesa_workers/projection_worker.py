@@ -393,4 +393,9 @@ async def process_artifact_cleanup_once(
                 claim_token=str(cleanup["claim_token"]),
             )
             result["completed"] += int(completed)
+    if hasattr(dao, "process_pending_original_deletes"):
+        blob_res = await dao.process_pending_original_deletes()
+        result["completed"] += int(blob_res.get("deleted", 0))
+    if result["completed"] > 0 and hasattr(dao, "_sql"):
+        await dao._sql.checkpoint("TRUNCATE")
     return result
