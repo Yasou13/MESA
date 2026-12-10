@@ -189,4 +189,7 @@ async def test_document_purge_erases_rule_quotes_in_both_ledgers(model_runtime):
         for row in await _rows(env, "memory_mutations"):
             assert "_mesa_legal_items" not in json.loads(row["metadata_json"])
         for row in await _rows(env, "raw_logs"):
-            assert "_mesa_legal_items" not in json.loads(row["payload"])["metadata"]
+            payload = json.loads(row["payload"])
+            assert payload.get("purged") is True
+            assert "_mesa_legal_items" not in payload.get("metadata", {})
+            assert "_mesa_legal_items" not in row["payload"]
