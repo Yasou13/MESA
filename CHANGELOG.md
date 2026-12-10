@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Large-ingest backpressure self-blocking (D133):** The combined runtime
+  worker now claims durable dispatches in headroom-safe waves below the
+  configured global and per-tenant in-flight caps (`claim_dispatch_queue` uses
+  `idx_dispatch_queue_claim` in bounded index order and keeps newly claimed
+  rows below `queue_max_in_flight_records` /
+  `queue_max_in_flight_records_per_tenant`), eliminating self-inflicted
+  `QueueOverCapacityError` stalls during large multi-document ingests while
+  keeping configured capacity limits and explicit-limit / mixed-tenant
+  `503 queue_over_capacity` backpressure unchanged.
 - `GET /v4/catalog/documents` now returns an empty list (`200 {"documents": []}`)
   instead of `500` when a caller has `READER` permission on a dataset that has
   not been provisioned yet; unauthorized callers still receive `403`.

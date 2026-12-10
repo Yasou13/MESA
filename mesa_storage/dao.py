@@ -11487,21 +11487,110 @@ class MemoryDAO:
         ]
 
     async def claim_dispatch_queue(
-        self, *, worker_id: str, limit: int = 100, lease_seconds: int = 300
+        self,
+        *,
+        worker_id: str,
+        limit: int = 100,
+        lease_seconds: int = 300,
+        max_global_in_flight: int | None = None,
+        max_per_tenant_in_flight: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Claim bounded durable queue records with a worker fencing token."""
+        """Claim bounded durable queue records with a worker fencing token.
+
+        When ``max_global_in_flight`` or ``max_per_tenant_in_flight`` is given,
+        newly claimed ``ENQUEUED`` / ``RETRY_PENDING`` rows stay below the
+        configured admission cap (ceiling ``max(1, cap - 1)``) so the combined
+        worker does not self-block ``admit_v4_memory``'s ``in_flight >= cap``
+        check while keeping configured limits unchanged. Expired ``IN_FLIGHT``
+        leases are already counted in ``in_flight`` and remain reclaimable.
+        """
         if not worker_id or not 1 <= limit <= 1000 or not 1 <= lease_seconds <= 3600:
             raise ValueError("invalid dispatch queue claim bounds")
+        if max_global_in_flight is not None and max_global_in_flight < 1:
+            raise ValueError("max_global_in_flight must be positive")
+        if max_per_tenant_in_flight is not None and max_per_tenant_in_flight < 1:
+            raise ValueError("max_per_tenant_in_flight must be positive")
+        global_ceiling = (
+            max(1, max_global_in_flight - 1)
+            if max_global_in_flight is not None
+            else None
+        )
+        tenant_ceiling = (
+            max(1, max_per_tenant_in_flight - 1)
+            if max_per_tenant_in_flight is not None
+            else None
+        )
         token = str(uuid.uuid4())
         async with self._sql.transaction() as db:
-            async with db.execute(
-                "SELECT queue_record_id FROM dispatch_queue WHERE state = 'ENQUEUED' "
-                "OR (state = 'RETRY_PENDING' AND (lease_expires_at IS NULL "
-                "OR lease_expires_at <= CURRENT_TIMESTAMP)) "
-                "OR (state = 'IN_FLIGHT' AND lease_expires_at <= CURRENT_TIMESTAMP) ORDER BY created_at LIMIT ?",
-                (limit,),
-            ) as cursor:
-                ids = [row[0] for row in await cursor.fetchall()]
+            if global_ceiling is None and tenant_ceiling is None:
+                async with db.execute(
+                    "SELECT queue_record_id FROM dispatch_queue WHERE state = 'ENQUEUED' "
+                    "OR (state = 'RETRY_PENDING' AND (lease_expires_at IS NULL "
+                    "OR lease_expires_at <= CURRENT_TIMESTAMP)) "
+                    "OR (state = 'IN_FLIGHT' AND lease_expires_at <= CURRENT_TIMESTAMP) ORDER BY created_at LIMIT ?",
+                    (limit,),
+                ) as cursor:
+                    ids = [row[0] for row in await cursor.fetchall()]
+            else:
+                async with db.execute(
+                    "SELECT tenant_id, COUNT(*) FROM dispatch_queue "
+                    "WHERE state = 'IN_FLIGHT' GROUP BY tenant_id"
+                ) as cursor:
+                    in_flight_by_tenant: dict[str, int] = {
+                        str(row[0]): int(row[1]) for row in await cursor.fetchall()
+                    }
+                global_in_flight = sum(in_flight_by_tenant.values())
+                scan_limit = max(limit * 4, 200)
+                candidates: list[Any] = []
+                # Reclaim expired IN_FLIGHT leases first (does not increase in_flight).
+                async with db.execute(
+                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
+                    "WHERE state = 'IN_FLIGHT' AND lease_expires_at <= CURRENT_TIMESTAMP "
+                    "LIMIT ?",
+                    (limit,),
+                ) as cursor:
+                    candidates.extend(await cursor.fetchall())
+                # Claim due retries next.
+                async with db.execute(
+                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
+                    "WHERE state = 'RETRY_PENDING' AND (lease_expires_at IS NULL "
+                    "OR lease_expires_at <= CURRENT_TIMESTAMP) "
+                    "LIMIT ?",
+                    (scan_limit,),
+                ) as cursor:
+                    candidates.extend(await cursor.fetchall())
+                # Use idx_dispatch_queue_claim (state, lease_expires_at, rowid) in O(scan_limit)
+                # without scanning/sorting a deep ENQUEUED backlog.
+                async with db.execute(
+                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
+                    "WHERE state = 'ENQUEUED' AND lease_expires_at IS NULL "
+                    "ORDER BY rowid LIMIT ?",
+                    (scan_limit,),
+                ) as cursor:
+                    candidates.extend(await cursor.fetchall())
+                ids = []
+                for row in candidates:
+                    if len(ids) >= limit:
+                        break
+                    qid = str(row[0])
+                    tid = str(row[1])
+                    state = str(row[2])
+                    if state == "IN_FLIGHT":
+                        ids.append(qid)
+                        continue
+                    if (
+                        global_ceiling is not None
+                        and global_in_flight >= global_ceiling
+                    ):
+                        continue
+                    if (
+                        tenant_ceiling is not None
+                        and in_flight_by_tenant.get(tid, 0) >= tenant_ceiling
+                    ):
+                        continue
+                    ids.append(qid)
+                    global_in_flight += 1
+                    in_flight_by_tenant[tid] = in_flight_by_tenant.get(tid, 0) + 1
             claimed: list[str] = []
             for queue_id in ids:
                 cursor = await db.execute(
