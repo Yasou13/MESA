@@ -108,6 +108,12 @@ performs **logical erasure** of the document from MESA's live stores:
     are outside Core's erasure boundary and must be governed by your own
     retention policy.
 
+If you use the gateway, purge through the gateway; purges made directly
+against Core (HTTP, CLI, stdio MCP) do not clean the gateway's own records.
+A gateway-originated purge clears affected operation responses, caller keys,
+document identifiers and approval payloads from its live ledger. Its operation
+status retains the opaque operation ID and state needed for polling.
+
 Avoid query/source content, credentials, raw model output and claim tokens in
 logs. IDs and aggregate diagnostics still reveal operational metadata and need
 access/retention policy. Historical reports may contain deployment details;

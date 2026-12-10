@@ -296,3 +296,95 @@ async def test_circuit_breaker_half_open_probe_cancellation_clears_inflight_flag
     assert await breaker.call(succeed) == "ok"
     assert breaker.state == "CLOSED"
 
+
+@pytest.mark.asyncio
+async def test_gateway_forget_erases_related_rows_and_keeps_state(gateway):
+    service, fake, connection_id, middleware = gateway
+    document_id = "private-document-marker"
+    old_remember = fake.v4_remember
+
+    async def remember(**kwargs):
+        return {**(await old_remember(**kwargs)), "document_id": document_id}
+
+    async def forget(**kwargs):
+        assert kwargs["document_id"] == document_id
+        return {
+            "document_id": document_id,
+            "state": "PURGED",
+            "pipeline_runs": ["private-pipeline"],
+        }
+
+    fake.v4_remember = remember
+    fake.v4_forget = forget
+
+    async def submit(tool, **arguments):
+        return await service.call_tool(
+            client_id="antigravity",
+            connection_id=connection_id,
+            tool_name=tool,
+            arguments=arguments,
+        )
+
+    stored = await submit(
+        "mesa_remember", content="original", idempotency_key="private-write-key"
+    )
+    await middleware.approval_repo.decide_approval(
+        stored["approval_id"], "APPROVED", "operator", document_id
+    )
+    assert await service.process_approved_operations() == 1
+    fake.mutation_states["mut_gateway_1"] = "COMMITTED"
+    assert (await service.operation_status("antigravity", stored["operation_id"]))[
+        "status"
+    ] == "COMMITTED"
+    pending = await submit(
+        "mesa_improve",
+        document_id=document_id,
+        content="correction",
+        idempotency_key="private-improve-key",
+    )
+    other = await submit(
+        "mesa_improve",
+        document_id="unrelated",
+        content="keep",
+        idempotency_key="other-key",
+    )
+    key = "private-forget-key"
+    purge = await submit("mesa_forget", document_id=document_id, idempotency_key=key)
+    await middleware.approval_repo.decide_approval(
+        purge["approval_id"], "APPROVED", "operator", document_id
+    )
+    assert await service.process_approved_operations() == 1
+    for item, state in (
+        (stored, "COMMITTED"),
+        (pending, "REJECTED"),
+        (purge, "COMMITTED"),
+    ):
+        expected = {"operation_id": item["operation_id"], "status": state}
+        assert (
+            await service.operation_status("antigravity", item["operation_id"])
+            == expected
+        )
+        row = await service._get_operation(item["operation_id"])
+        assert row["idempotency_key"].startswith("erased:")
+        assert row["payload_encrypted"] == b"" and row["payload_hash"] == ""
+        assert all(
+            row[field] is None
+            for field in (
+                "response_json",
+                "mutation_id",
+                "error_message",
+                "approval_id",
+            )
+        )
+        approval = await middleware.approval_repo.get_approval_request(
+            item["approval_id"]
+        )
+        assert approval["payload_encrypted"] is None and approval["payload_hash"] == ""
+        assert approval["decision_reason"] is None and approval["status"] != "PENDING"
+    assert await service.operation_status("antigravity", other["operation_id"]) == other
+    assert await submit(
+        "mesa_forget", document_id=document_id, idempotency_key=key
+    ) == {
+        "operation_id": purge["operation_id"],
+        "status": "COMMITTED",
+    }

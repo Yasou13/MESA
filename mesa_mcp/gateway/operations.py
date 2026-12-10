@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from mesa_memory.security.input_validation import validate_write_payload
 from mesa_memory.security.untrusted_memory import render_untrusted_memory
@@ -111,7 +112,9 @@ class GatewayOperationService:
         self._engine = engine
         self._middleware = middleware
         self._v4 = v4_service
-        self._cipher = Fernet(encryption_key.encode())
+        self._key = encryption_key.encode()
+        self._cipher = Fernet(self._key)
+        self._write_lock = asyncio.Lock()
         self._breaker = CircuitBreaker()
         self._recall_cache: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(
             max_size=512, default_ttl_seconds=45.0
@@ -220,50 +223,92 @@ class GatewayOperationService:
             )
         if tool_name == "mesa_recall":
             return await self._recall(binding, client, arguments)
+        return await self._submit_operation(
+            binding, client, connection_id, tool_name, arguments
+        )
+
+    async def _submit_operation(
+        self,
+        binding: dict[str, Any],
+        client: dict[str, Any],
+        connection_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
         if tool_name not in _WRITE_TOOLS:
             raise MCPError("NOT_FOUND", "unknown MCP tool")
         _validate_write_arguments(arguments)
         idempotency_key = _required(arguments, "idempotency_key")
-        operation = await self._create_operation(
-            client_id, binding, connection_id, tool_name, idempotency_key, arguments
-        )
-        if operation["status"] != "CREATED":
-            return await self.operation_status(client_id, operation["operation_id"])
-        effect = await self._middleware.policy_engine.evaluate(
-            client_id, binding["external_project_id"], _POLICY_OPERATIONS[tool_name]
-        )
-        if effect == "DENY":
-            await self._set_operation(
-                operation["operation_id"], "DENIED", error_code="DENIED"
+        if tool_name == "mesa_forget":
+            _required(arguments, "document_id")
+        client_id = client["client_id"]
+        async with self._write_lock:
+            operation = await self._create_operation(
+                client_id, binding, connection_id, tool_name, idempotency_key, arguments
             )
-            return await self.operation_status(client_id, operation["operation_id"])
-        if effect == "REQUIRE_APPROVAL":
-            approval_id = f"apr_{uuid.uuid4().hex}"
-            await self._middleware.approval_repo.create_approval_request(
-                approval_id=approval_id,
-                call_id=operation["operation_id"],
-                client_id=client_id,
-                operation=_POLICY_OPERATIONS[tool_name],
-                request_summary=f"{tool_name} requested via Antigravity",
-                payload_hash=operation["payload_hash"],
-                payload_encrypted=operation["payload_encrypted"],
+            operation_id = operation["operation_id"]
+            if operation["status"] != "CREATED":
+                return await self.operation_status(client_id, operation_id)
+            effect = await self._middleware.policy_engine.evaluate(
+                client_id, binding["external_project_id"], _POLICY_OPERATIONS[tool_name]
             )
-            await self._set_operation(
-                operation["operation_id"], "PENDING_APPROVAL", approval_id=approval_id
-            )
-            return await self.operation_status(client_id, operation["operation_id"])
-        return await self._run_operation(operation, binding, client)
+            if effect == "DENY":
+                await self._set_operation(operation_id, "DENIED", error_code="DENIED")
+            elif effect == "REQUIRE_APPROVAL":
+                approval_id = f"apr_{uuid.uuid4().hex}"
+                host = (
+                    "Codex"
+                    if connection_id.startswith("credential:")
+                    else "Antigravity"
+                )
+                await self._middleware.approval_repo.create_approval_request(
+                    approval_id=approval_id,
+                    call_id=operation_id,
+                    client_id=client_id,
+                    operation=_POLICY_OPERATIONS[tool_name],
+                    request_summary=f"{tool_name} requested via {host}",
+                    payload_hash=operation["payload_hash"],
+                    payload_encrypted=operation["payload_encrypted"],
+                )
+                await self._set_operation(
+                    operation_id, "PENDING_APPROVAL", approval_id=approval_id
+                )
+            else:
+                return await self._run_operation(operation, binding, client)
+            return await self.operation_status(client_id, operation_id)
 
     async def process_approved_operations(self) -> int:
-        """Claim and execute approved work after a restart or disconnected bridge."""
+        """Claim approved work and recover forgets interrupted by a restart."""
+        async with self._write_lock:
+            return await self._process_approved_operations()
+
+    async def _process_approved_operations(self) -> int:
         async with self._engine.connection() as db:
             db.row_factory = __import__("aiosqlite").Row
             async with db.execute(
-                "SELECT * FROM mcp_operations WHERE status IN ('PENDING_APPROVAL', 'APPROVED')"
+                "SELECT * FROM mcp_operations WHERE status IN ('PENDING_APPROVAL', 'APPROVED') "
+                "OR (tool_name = 'mesa_forget' AND status IN ('COMMITTED', 'DISPATCHING') "
+                "AND length(payload_encrypted) > 0)"
             ) as cursor:
                 operations = [dict(row) for row in await cursor.fetchall()]
         completed = 0
         for operation in operations:
+            if operation["status"] in {"COMMITTED", "DISPATCHING"}:
+                binding, client = await self._scope_for_operation(operation)
+                if operation["status"] == "COMMITTED":
+                    payload = self._operation_payload(operation)
+                    await self._scrub_purged_operations(
+                        binding,
+                        _required(payload, "document_id"),
+                        operation["operation_id"],
+                    )
+                else:
+                    try:
+                        await self._run_operation(operation, binding, client)
+                    except MCPError:
+                        continue  # Operation remains retryable while Core is unavailable.
+                completed += 1
+                continue
             approval = await self._middleware.approval_repo.get_approval_request(
                 str(operation["approval_id"])
             )
@@ -299,12 +344,13 @@ class GatewayOperationService:
                 binding, client = await self._scope_for_operation(operation)
                 await self._run_operation(operation, binding, client)
             except MCPError as exc:
-                await self._set_operation(
-                    operation["operation_id"],
-                    "FAILED",
-                    error_code=exc.code,
-                    error_message=exc.message,
-                )
+                if operation["tool_name"] != "mesa_forget" or not exc.retryable:
+                    await self._set_operation(
+                        operation["operation_id"],
+                        "FAILED",
+                        error_code=exc.code,
+                        error_message=exc.message,
+                    )
             completed += 1
         return completed
 
@@ -343,52 +389,13 @@ class GatewayOperationService:
             )
         if tool_name == "mesa_recall":
             return await self._recall(binding, client, arguments)
-        if tool_name not in _WRITE_TOOLS:
-            raise MCPError("NOT_FOUND", "unknown MCP tool")
-        _validate_write_arguments(arguments)
-        idempotency_key = _required(arguments, "idempotency_key")
-        operation = await self._create_operation(
-            principal.client_id,
+        return await self._submit_operation(
             binding,
+            client,
             f"credential:{principal.credential_id}",
             tool_name,
-            idempotency_key,
             arguments,
         )
-        if operation["status"] != "CREATED":
-            return await self.operation_status_for_principal(
-                principal, operation["operation_id"]
-            )
-        effect = await self._middleware.policy_engine.evaluate(
-            principal.client_id,
-            binding["external_project_id"],
-            _POLICY_OPERATIONS[tool_name],
-        )
-        if effect == "DENY":
-            await self._set_operation(
-                operation["operation_id"], "DENIED", error_code="DENIED"
-            )
-            return await self.operation_status_for_principal(
-                principal, operation["operation_id"]
-            )
-        if effect == "REQUIRE_APPROVAL":
-            approval_id = f"apr_{uuid.uuid4().hex}"
-            await self._middleware.approval_repo.create_approval_request(
-                approval_id=approval_id,
-                call_id=operation["operation_id"],
-                client_id=principal.client_id,
-                operation=_POLICY_OPERATIONS[tool_name],
-                request_summary=f"{tool_name} requested via Codex",
-                payload_hash=operation["payload_hash"],
-                payload_encrypted=operation["payload_encrypted"],
-            )
-            await self._set_operation(
-                operation["operation_id"], "PENDING_APPROVAL", approval_id=approval_id
-            )
-            return await self.operation_status_for_principal(
-                principal, operation["operation_id"]
-            )
-        return await self._run_operation(operation, binding, client)
 
     async def _scope(
         self, client_id: str, connection_id: str
@@ -485,20 +492,22 @@ class GatewayOperationService:
         cached = self._recall_cache.get(key)
         if cached is not None:
             return {**cached, "cache_status": "HIT"}
-        task = self._inflight_recalls.get(key)
+        inflight = self._inflight_recalls
+        task = inflight.get(key)
         if task is None:
             task = asyncio.create_task(
                 self._fetch_recall(
                     binding, client, query, limit, mode, token_budget, include_types, temporal
                 )
             )
-            self._inflight_recalls[key] = task
+            inflight[key] = task
         try:
             result = await task
         finally:
-            if task.done():
-                self._inflight_recalls.pop(key, None)
-        self._recall_cache.put(key, result, ttl_seconds=45.0)
+            if task.done() and inflight.get(key) is task:
+                inflight.pop(key, None)
+        if inflight is self._inflight_recalls:
+            self._recall_cache.put(key, result, ttl_seconds=45.0)
         return {**result, "cache_status": "MISS"}
 
     @staticmethod
@@ -610,6 +619,19 @@ class GatewayOperationService:
         )
         digest = canonical_payload_hash(payload)
         async with self._engine.transaction() as db:
+            async with db.execute(
+                "SELECT * FROM mcp_operations WHERE client_id = ? AND binding_id = ? "
+                "AND tool_name = ? AND idempotency_key = ? AND length(payload_encrypted) = 0",
+                (
+                    client_id,
+                    binding["binding_id"],
+                    tool_name,
+                    self._erased_key(idempotency_key),
+                ),
+            ) as cursor:
+                erased = await cursor.fetchone()
+            if erased is not None:
+                return dict(erased)
             await db.execute(
                 "INSERT OR IGNORE INTO mcp_operations (operation_id, client_id, binding_id, connection_id, tool_name, idempotency_key, payload_hash, payload_encrypted, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CREATED')",
                 (
@@ -636,12 +658,93 @@ class GatewayOperationService:
             raise MCPError("INVALID_ARGUMENT", "idempotency_key payload mismatch")
         return operation
 
+    def _erased_key(self, key: str) -> str:
+        digest = hmac.digest(
+            self._key, b"mesa-gateway-erased-key\0" + key.encode(), "sha256"
+        )
+        return f"erased:{digest.hex()}"
+
+    def _operation_payload(self, operation: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(self._cipher.decrypt(operation["payload_encrypted"]))
+
+    async def _scrub_purged_operations(
+        self, binding: dict[str, Any], document_id: str, forget_id: str
+    ) -> None:
+        self._invalidate_recall_cache()
+        async with self._engine.transaction() as db:
+            async with db.execute(
+                """
+                SELECT o.*, b.tenant_id, b.workspace_id, b.dataset_id, c.principal_id
+                FROM mcp_operations o JOIN mcp_project_bindings b USING (binding_id)
+                JOIN mcp_clients c ON c.client_id = o.client_id
+                WHERE b.tenant_id = ? AND b.dataset_id = ? AND length(o.payload_encrypted) > 0
+                """,
+                (binding["tenant_id"], binding["dataset_id"]),
+            ) as cursor:
+                operations = await cursor.fetchall()
+            for row in operations:
+                operation = dict(row)
+                operation_id = operation["operation_id"]
+                if operation_id == forget_id:
+                    status = "COMMITTED"
+                elif self._targets_document(operation, document_id):
+                    status = operation["status"]
+                    if status not in {"COMMITTED", "DENIED", "FAILED", "REJECTED"}:
+                        status = "REJECTED"
+                else:
+                    continue
+                await db.execute(
+                    """
+                    UPDATE mcp_operations SET status = ?, idempotency_key = ?, payload_hash = '',
+                        payload_encrypted = X'', response_json = NULL, mutation_id = NULL,
+                        approval_id = NULL, error_code = NULL, error_message = NULL,
+                        updated_at = CURRENT_TIMESTAMP,
+                        completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP)
+                    WHERE operation_id = ?
+                    """,
+                    (
+                        status,
+                        self._erased_key(operation["idempotency_key"]),
+                        operation_id,
+                    ),
+                )
+                await db.execute(
+                    """
+                    UPDATE mcp_approval_requests SET payload_hash = '', payload_encrypted = NULL,
+                        decision_reason = NULL,
+                        status = CASE WHEN status = 'PENDING' THEN 'REJECTED' ELSE status END
+                    WHERE call_id = ?
+                    """,
+                    (operation_id,),
+                )
+            await db.commit()
+
+    def _targets_document(self, operation: dict[str, Any], document_id: str) -> bool:
+        if _operation_result_payload(operation).get("document_id") == document_id:
+            return True
+        if operation["tool_name"] == "mesa_remember":
+            # The gateway's remember path generates the ID from the scoped key
+            # before Core admits the mutation, including on failed or pending writes.
+            seed = MesaHttpV4Service._physical_identity_seed(
+                tenant_id=operation["tenant_id"],
+                workspace_id=operation["workspace_id"],
+                dataset_id=operation["dataset_id"],
+                actor_id=operation["principal_id"],
+                operation_type="REMEMBER",
+                idempotency_key=operation["idempotency_key"],
+            )
+            return document_id == f"doc_{seed}"
+        try:
+            payload = self._operation_payload(operation)
+        except (InvalidToken, ValueError):
+            return False
+        target = payload.get("document_id")
+        return isinstance(target, str) and target.strip() == document_id
+
     async def _run_operation(
         self, operation: dict[str, Any], binding: dict[str, Any], client: dict[str, Any]
     ) -> dict[str, Any]:
-        payload = json.loads(
-            self._cipher.decrypt(operation["payload_encrypted"]).decode()
-        )
+        payload = self._operation_payload(operation)
         if canonical_payload_hash(payload) != operation["payload_hash"]:
             await self._set_operation(
                 operation["operation_id"],
@@ -658,6 +761,11 @@ class GatewayOperationService:
             "actor_id": client["principal_id"],
             "idempotency_key": operation["idempotency_key"],
         }
+        purge = operation["tool_name"] == "mesa_forget"
+        if purge:
+            # The worker can repeat the idempotent Core call if the gateway
+            # exits after Core accepts the purge and before the ledger is scrubbed.
+            await self._set_operation(operation["operation_id"], "DISPATCHING")
         try:
             if operation["tool_name"] == "mesa_remember":
                 provenance = _remember_provenance(payload)
@@ -681,12 +789,13 @@ class GatewayOperationService:
                     )
                 )
             else:
-                response = await self._breaker.call(
-                    lambda: self._v4.v4_forget(
-                        **scope, document_id=_required(payload, "document_id")
-                    )
+                document_id = _required(payload, "document_id")
+                await self._breaker.call(
+                    lambda: self._v4.v4_forget(**scope, document_id=document_id)
                 )
         except MCPError as exc:
+            if purge and exc.retryable:
+                raise
             await self._set_operation(
                 operation["operation_id"],
                 "FAILED",
@@ -694,6 +803,13 @@ class GatewayOperationService:
                 error_message=exc.message,
             )
             raise
+        if purge:
+            await self._scrub_purged_operations(
+                binding, document_id, operation["operation_id"]
+            )
+            return await self.operation_status(
+                operation["client_id"], operation["operation_id"]
+            )
         mutation_id = (
             response.get("mutation_id") if isinstance(response, dict) else None
         )
@@ -706,7 +822,7 @@ class GatewayOperationService:
             mutation_id=mutation_id,
             response=response,
         )
-        self._invalidate_recall_cache(binding["binding_id"])
+        self._invalidate_recall_cache()
         return await self.operation_status(
             operation["client_id"], operation["operation_id"]
         )
@@ -784,7 +900,7 @@ class GatewayOperationService:
         terminal = status in {"COMMITTED", "REJECTED", "DENIED", "FAILED"}
         async with self._engine.transaction() as db:
             await db.execute(
-                "UPDATE mcp_operations SET status = ?, approval_id = COALESCE(?, approval_id), mutation_id = COALESCE(?, mutation_id), response_json = COALESCE(?, response_json), error_code = COALESCE(?, error_code), error_message = COALESCE(?, error_message), updated_at = CURRENT_TIMESTAMP, completed_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END WHERE operation_id = ?",
+                "UPDATE mcp_operations SET status = ?, approval_id = COALESCE(?, approval_id), mutation_id = COALESCE(?, mutation_id), response_json = COALESCE(?, response_json), error_code = COALESCE(?, error_code), error_message = COALESCE(?, error_message), updated_at = CURRENT_TIMESTAMP, completed_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END WHERE operation_id = ? AND length(payload_encrypted) > 0",
                 (
                     status,
                     approval_id,
@@ -839,11 +955,9 @@ class GatewayOperationService:
                 row = await cursor.fetchone()
         return dict(row) if row else None
 
-    def _invalidate_recall_cache(self, binding_id: str) -> None:
-        # Cache values are keyed from a digest, so inspect their binding marker in
-        # the value rather than trying to reverse the digest.  Expiring all entries
-        # remains bounded (45 seconds) and is safer than serving a stale write.
+    def _invalidate_recall_cache(self) -> None:
         self._recall_cache.clear()
+        self._inflight_recalls = {}
 
     async def _policy_cache_version(self) -> str:
         """Fold durable policy state into recall cache identity."""
@@ -936,6 +1050,11 @@ def _operation_result_payload(operation: dict[str, Any]) -> dict[str, Any]:
 
 
 def _operation_response(operation: dict[str, Any]) -> dict[str, Any]:
+    if not operation["payload_encrypted"]:
+        return {
+            "operation_id": operation["operation_id"],
+            "status": operation["status"],
+        }
     result = {
         "operation_id": operation["operation_id"],
         "status": operation["status"],
