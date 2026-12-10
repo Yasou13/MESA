@@ -147,7 +147,7 @@ async def test_openai_client_non_streaming_streaming_and_scope_errors(
         return 200, chat_completion_payload(
             json.dumps(
                 {
-                    "answer": "Termination notice is 30 days.",
+                    "answer": "Termination notice is 30 days [1][8].",
                     "citations": [1],
                     "not_found": False,
                 }
@@ -199,7 +199,7 @@ async def test_openai_client_non_streaming_streaming_and_scope_errors(
             )
             assert resp.object == "chat.completion"
             content = resp.choices[0].message.content or ""
-            assert "Termination notice is 30 days." in content
+            assert "Termination notice is 30 days [1]." in content
             assert "Sources:" in content
             assert "[1] doc-lease" in content
             assert resp.usage is not None
@@ -207,6 +207,8 @@ async def test_openai_client_non_streaming_streaming_and_scope_errors(
             assert resp.usage.completion_tokens == 10
             assert resp.usage.total_tokens == 40
             citations = resp.model_extra["mesa_citations"]
+            issues = resp.model_extra["mesa_citation_issues"]
+            assert issues == [{"code": "unknown_source", "source_number": 8}]
             assert len(citations) == 1
             assert citations[0]["document_id"] == "doc-lease"
             assert citations[0]["span"] == {"start": 0, "end": len(doc_text)}
@@ -222,6 +224,7 @@ async def test_openai_client_non_streaming_streaming_and_scope_errors(
             assert chunks[0].choices[0].delta.content == content
             assert chunks[0].choices[0].finish_reason == "stop"
             assert chunks[0].model_extra["mesa_citations"] == citations
+            assert chunks[0].model_extra["mesa_citation_issues"] == issues
 
             # 3. Bad model scope -> 404
             with pytest.raises(openai.NotFoundError):

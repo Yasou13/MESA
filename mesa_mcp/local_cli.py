@@ -286,9 +286,8 @@ def ask_command(args: argparse.Namespace) -> None:
         reason = resp.get("not_found_reason")
         suffix = f" ({reason})" if reason else ""
         print(f"Not found{suffix}.")
-        return
-
-    print(resp.get("answer", ""))
+    else:
+        print(resp.get("answer", ""))
     citations = resp.get("citations") or []
     if citations:
         print("\nCitations:")
@@ -315,6 +314,13 @@ def ask_command(args: argparse.Namespace) -> None:
                 loc_parts.append(f"sheet {cit['sheet']}{rows}")
             loc_str = f" ({', '.join(loc_parts)})" if loc_parts else ""
             print(f"  [{num}] {doc_id}{rev_str}{span_str}{loc_str}")
+
+    if issues := resp.get("citation_issues"):
+        print("\nCitation issues")
+        for issue in issues:
+            number = issue.get("source_number")
+            marker = f" [{number}]" if number is not None else ""
+            print(f"  {issue['code'].replace('_', ' ')}{marker}")
 
 
 def summarize_command(args: argparse.Namespace) -> None:

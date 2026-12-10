@@ -3665,6 +3665,32 @@
         "title": "V4AskCitation",
         "description": "Exact source citation verified to come from the prompt context (D103)."
       },
+      "V4AskCitationIssue": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "source_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "source_number"
+        ],
+        "title": "V4AskCitationIssue",
+        "description": "An inline reference or direct quote that needed correction."
+      },
       "V4AskRequest": {
         "properties": {
           "question": {
@@ -3855,6 +3881,13 @@
             },
             "type": "array",
             "title": "Citations"
+          },
+          "citation_issues": {
+            "items": {
+              "$ref": "#/components/schemas/V4AskCitationIssue"
+            },
+            "type": "array",
+            "title": "Citation Issues"
           },
           "not_found": {
             "type": "boolean",

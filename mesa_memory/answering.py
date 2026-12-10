@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -34,7 +36,12 @@ _ASK_JSON_INSTRUCTIONS = (
     '"citations": [<integer source_number values from the evidence>], '
     '"not_found": <true or false>}\n'
     "Rules:\n"
-    "- Cite only integer source_number values present in the provided evidence.\n"
+    "- Put inline [n] after each supported claim, using the source_number of the evidence. "
+    "Use [1][2] for multiple sources. List the same numbers in citations in first-use order.\n"
+    '- For a verbatim quote, use "exact source text" [n] or “exact source text” [n]. '
+    "Copy it exactly from the passage addressed by the source, including punctuation, "
+    "and put the marker immediately after the closing quote. When a passage field is "
+    "shown with expanded text, quote only from the passage field.\n"
     '- If the evidence does not answer the question, set "not_found": true, "answer": "", and "citations": [].\n'
     "- Never output prose, markdown fences, or keys outside answer, citations, and not_found."
 )
@@ -48,6 +55,76 @@ class AskLLMOutput(BaseModel):
     answer: str = ""
     citations: list[int] = Field(default_factory=list)
     not_found: bool = False
+
+
+class CitationIssue(TypedDict):
+    code: str
+    source_number: int | None
+
+
+_MARKER = r"\[[ \t]*[+-]?[0-9]+(?:[ \t]*,[ \t]*[+-]?[0-9]+)*[ \t]*\]"
+_ANSWER_TOKEN = re.compile(
+    rf'(?P<quote>"[^"]*"|“[^”]*”)(?:[ \t]*(?P<quote_marker>{_MARKER}))?'
+    rf"|(?P<marker>{_MARKER})"
+)
+
+
+def _marker_number(marker: str) -> int | None:
+    digits = marker[1:-1]
+    if 1 <= len(digits) <= 9 and digits.isdecimal() and digits[0] != "0":
+        return int(digits)
+    return None
+
+
+async def _verify_inline_citations(
+    answer: str,
+    sources: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+    read_passage: Callable[[dict[str, Any], dict[str, Any]], Awaitable[str]],
+) -> tuple[str, list[int], list[CitationIssue], bool]:
+    """Verify source pointers and exact quotes, retaining the rest of the answer."""
+    issues: list[CitationIssue] = []
+    numbers: dict[int, None] = {}
+    passages: dict[int, str] = {}
+    parts: list[str] = []
+    cursor = 0
+    saw_marker = False
+    for token in _ANSWER_TOKEN.finditer(answer):
+        parts.append(answer[cursor : token.start()])
+        cursor = token.end()
+        quote = token["quote"]
+        marker = token["quote_marker"] or token["marker"]
+        saw_marker |= marker is not None
+        number = _marker_number(marker) if marker else None
+        if marker is None:
+            code = "quote_without_marker"
+        elif number is None:
+            code = "invalid_marker"
+        elif number not in sources:
+            code = "unknown_source"
+        else:
+            code = ""
+            if quote is not None:
+                if number not in passages:
+                    passages[number] = await read_passage(*sources[number])
+                quoted_text = quote[1:-1]
+                if not quoted_text.strip() or quoted_text not in passages[number]:
+                    code = "quote_not_in_passage"
+            if not code:
+                numbers[number] = None
+                parts.append(token[0])
+                continue
+
+        issues.append({"code": code, "source_number": number})
+        if quote is not None:
+            # Numeric brackets inside literal quotes are text. Remove them if
+            # dropping the quote delimiters would turn them into markers.
+            parts.append(
+                re.sub(_MARKER, "", quote[1:-1]).translate(str.maketrans("", "", '"“”'))
+            )
+        elif cursor == len(answer) or answer[cursor] in " \t\r\n.,;:!?)]":
+            parts[-1] = parts[-1].rstrip(" \t")
+    parts.append(answer[cursor:])
+    return "".join(parts).strip(), list(numbers), issues, saw_marker
 
 
 def extract_passage_text(item: dict[str, Any]) -> str:
@@ -140,6 +217,7 @@ def citation_from_search_result(
 def build_ask_messages(
     question: str,
     sources: list[tuple[dict[str, Any], str]],
+    base_passages: dict[int, str],
 ) -> list[dict[str, str]]:
     """Build system + user messages with RECOMMENDED_SYSTEM_PROMPT and untrusted wrapping."""
     evidence_records: list[dict[str, Any]] = []
@@ -152,6 +230,8 @@ def build_ask_messages(
             "valid_to": citation.get("valid_to", ""),
             "text": text,
         }
+        if citation["source_number"] in base_passages:
+            record["passage"] = base_passages[citation["source_number"]]
         for loc_key in ("page", "sheet", "row_start", "row_end"):
             if loc_key in citation and citation[loc_key] is not None:
                 record[loc_key] = citation[loc_key]
@@ -216,6 +296,7 @@ async def answer_from_results(
     question: str,
     results: list[dict[str, Any]],
     adapter: BaseUniversalLLMAdapter,
+    read_passage: Callable[[dict[str, Any], dict[str, Any]], Awaitable[str]],
     degraded_sources: list[str] | None = None,
     expanded_texts: dict[int, str] | None = None,
     max_tokens: int = 1024,
@@ -225,7 +306,8 @@ async def answer_from_results(
     degraded = list(degraded_sources or [])
 
     sources: list[tuple[dict[str, Any], str]] = []
-    citations_by_num: dict[int, dict[str, Any]] = {}
+    sources_by_num: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    base_passages: dict[int, str] = {}
     for idx, item in enumerate(results):
         source_number = len(sources) + 1
         base_text = extract_passage_text(item)
@@ -238,12 +320,15 @@ async def answer_from_results(
             continue
         cit = citation_from_search_result(source_number, item)
         sources.append((cit, prompt_text))
-        citations_by_num[source_number] = cit
+        sources_by_num[source_number] = (cit, item)
+        if prompt_text != base_text:
+            base_passages[source_number] = base_text
 
     if not sources:
         return {
             "answer": "",
             "citations": [],
+            "citation_issues": [],
             "not_found": True,
             "not_found_reason": "no_matching_evidence",
             "usage": {
@@ -256,7 +341,7 @@ async def answer_from_results(
             "degraded_sources": degraded,
         }
 
-    messages = build_ask_messages(question, sources)
+    messages = build_ask_messages(question, sources, base_passages)
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
@@ -307,6 +392,7 @@ async def answer_from_results(
             return {
                 "answer": "",
                 "citations": [],
+                "citation_issues": [],
                 "not_found": True,
                 "not_found_reason": "malformed_llm_response",
                 "usage": {
@@ -331,6 +417,7 @@ async def answer_from_results(
         return {
             "answer": "",
             "citations": [],
+            "citation_issues": [],
             "not_found": True,
             "not_found_reason": "model_not_found",
             "usage": usage,
@@ -339,25 +426,26 @@ async def answer_from_results(
             "degraded_sources": degraded,
         }
 
-    valid_citations: list[dict[str, Any]] = []
-    seen_nums: set[int] = set()
-    for cited_num in parsed_output.citations:
-        if cited_num not in citations_by_num:
-            logger.warning(
-                "ASK_DROPPED_OUT_OF_CONTEXT_CITATION | cited_source=%s valid_range=1..%d",
-                cited_num,
-                len(citations_by_num),
-            )
-            continue
-        if cited_num in seen_nums:
-            continue
-        seen_nums.add(cited_num)
-        valid_citations.append(citations_by_num[cited_num])
+    answer_text, source_numbers, issues, saw_marker = await _verify_inline_citations(
+        parsed_output.answer, sources_by_num, read_passage
+    )
 
-    if not valid_citations:
+    if not saw_marker:
+        # Older model outputs can still name sources in the flat list.
+        source_numbers = list(
+            dict.fromkeys(
+                number for number in parsed_output.citations if number in sources_by_num
+            )
+        )
+        if source_numbers and answer_text:
+            answer_text += " " + "".join(f"[{number}]" for number in source_numbers)
+            issues.append({"code": "missing_inline_citations", "source_number": None})
+
+    if not saw_marker and not source_numbers:
         return {
             "answer": "",
             "citations": [],
+            "citation_issues": issues,
             "not_found": True,
             "not_found_reason": "no_valid_citations",
             "usage": usage,
@@ -366,11 +454,11 @@ async def answer_from_results(
             "degraded_sources": degraded,
         }
 
-    answer_text = parsed_output.answer.strip()
     if not answer_text:
         return {
             "answer": "",
             "citations": [],
+            "citation_issues": issues,
             "not_found": True,
             "not_found_reason": "empty_answer",
             "usage": usage,
@@ -381,7 +469,8 @@ async def answer_from_results(
 
     return {
         "answer": answer_text,
-        "citations": valid_citations,
+        "citations": [sources_by_num[number][0] for number in source_numbers],
+        "citation_issues": issues,
         "not_found": False,
         "not_found_reason": None,
         "usage": usage,

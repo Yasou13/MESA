@@ -200,7 +200,16 @@ _OUTPUTS = {
     "mesa_ask": _fields(
         ("answer", "citations", "not_found"),
         answer=_STRING,
-        citations=_array(_CITATION),
+        citations=_array(
+            _fields(("source_number",), source_number=_INT, **_CITATION["properties"])
+        ),
+        citation_issues=_array(
+            _fields(
+                ("code", "source_number"),
+                code=_STRING,
+                source_number={"type": ["integer", "null"]},
+            )
+        ),
         not_found=_BOOL,
         not_found_reason=_NULLABLE_STRING,
         usage=_USAGE,

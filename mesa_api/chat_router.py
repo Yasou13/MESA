@@ -113,7 +113,7 @@ def _format_cited_answer(ask_result: dict[str, Any]) -> str:
     if not citations:
         return answer or _NOT_FOUND_TEXT
     lines = [answer, "", "Sources:"]
-    for idx, cit in enumerate(citations, start=1):
+    for cit in citations:
         doc_id = cit.get("document_id") or "unknown"
         details: list[str] = []
         if cit.get("revision_number") is not None:
@@ -135,7 +135,7 @@ def _format_cited_answer(ask_result: dict[str, Any]) -> str:
         if valid_from or valid_to:
             details.append(f"valid {valid_from or '..'}..{valid_to or 'present'}")
         suffix = f" ({', '.join(details)})" if details else ""
-        lines.append(f"[{idx}] {doc_id}{suffix}")
+        lines.append(f"[{cit['source_number']}] {doc_id}{suffix}")
     return "\n".join(lines)
 
 
@@ -179,6 +179,7 @@ def create_chat_router(
         created = int(time.time())
         content = _format_cited_answer(ask_result)
         citations = list(ask_result.get("citations") or [])
+        citation_issues = list(ask_result.get("citation_issues") or [])
         usage_raw = ask_result.get("usage") or {}
         usage = {
             "prompt_tokens": int(usage_raw.get("prompt_tokens", 0)),
@@ -201,6 +202,7 @@ def create_chat_router(
                 ],
                 "usage": usage,
                 "mesa_citations": citations,
+                "mesa_citation_issues": citation_issues,
                 "mesa_not_found": bool(ask_result.get("not_found", False)),
             }
 
@@ -224,6 +226,7 @@ def create_chat_router(
             ],
             "usage": usage,
             "mesa_citations": citations,
+            "mesa_citation_issues": citation_issues,
             "mesa_not_found": bool(ask_result.get("not_found", False)),
         }
 

@@ -721,6 +721,13 @@ class V4AskUsage(BaseModel):
     total_tokens: int = Field(default=0, ge=0)
 
 
+class V4AskCitationIssue(BaseModel):
+    """An inline reference or direct quote that needed correction."""
+
+    code: str
+    source_number: int | None
+
+
 class V4AskResponse(BaseModel):
     """Grounded answer with verified citations or explicit not_found (D103)."""
 
@@ -728,6 +735,7 @@ class V4AskResponse(BaseModel):
 
     answer: str
     citations: list[V4AskCitation]
+    citation_issues: list[V4AskCitationIssue] = Field(default_factory=list)
     not_found: bool
     not_found_reason: str | None = None
     usage: V4AskUsage
@@ -1199,6 +1207,37 @@ async def execute_v4_ask(
             level="READ",
         )
     )
+
+    async def read_passage(citation: dict[str, Any], item: dict[str, Any]) -> str:
+        provenance = item.get("provenance")
+        first = provenance[0] if isinstance(provenance, list) and provenance else {}
+        dataset_id = item.get("dataset_id") or (
+            first.get("dataset_id") if isinstance(first, dict) else None
+        )
+        if dataset_id is None and len(datasets) == 1:
+            dataset_id = datasets[0]
+        span = citation["span"]
+        if (
+            dataset_id not in datasets
+            or not citation["document_id"]
+            or not citation["revision_id"]
+            or not span
+            or not 0 <= span["start"] < span["end"]
+        ):
+            return ""
+        try:
+            passage = await dao.get_v4_document_text(
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                document_id=citation["document_id"],
+                revision_id=citation["revision_id"],
+                start=span["start"],
+                end=span["end"],
+            )
+        except (CatalogIdentityNotFoundError, ValueError):
+            return ""
+        return str(passage["text"])
+
     try:
         adapter = AdapterFactory.get_adapter()
     except LLMNotConfiguredError as exc:
@@ -1301,6 +1340,7 @@ async def execute_v4_ask(
                 question=payload.question,
                 results=results,
                 adapter=adapter,
+                read_passage=read_passage,
                 degraded_sources=degraded,
                 expanded_texts=expanded_texts,
                 max_tokens=effective_max_tokens,

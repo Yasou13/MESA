@@ -18,7 +18,7 @@ from typing import Any, Callable, Literal, Optional, TypedDict
 from urllib.parse import quote, unquote
 
 import httpx
-from typing_extensions import Self
+from typing_extensions import NotRequired, Self
 
 from mesa_api.schemas import ErrorResponse
 from mesa_storage.temporal import normalize_temporal_metadata
@@ -127,11 +127,19 @@ class V4AskUsage(TypedDict):
     total_tokens: int
 
 
+class V4AskCitationIssue(TypedDict):
+    """Typed diagnostics for checked source references and quotes."""
+
+    code: str
+    source_number: int | None
+
+
 class V4AskResponse(TypedDict):
     """Typed response returned by POST /v4/ask (D103)."""
 
     answer: str
     citations: list[V4AskCitation]
+    citation_issues: NotRequired[list[V4AskCitationIssue]]
     not_found: bool
     not_found_reason: str | None
     usage: V4AskUsage

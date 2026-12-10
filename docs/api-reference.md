@@ -147,11 +147,25 @@ dataset read grant and the actor's `SESSION_CREATE` permission. You can supply
 with a time zone offset. `limit` sets the number of passages, from 1 to 50
 with a default of 8.
 
-The response includes `answer`, `citations`, `not_found`, `not_found_reason`,
-`usage`, `latency_ms`, `model` and `degraded_sources`. MESA treats the retrieved
-text as untrusted data in the model prompt and only accepts citations from the
-supplied context. An abstention returns `not_found: true` with an empty answer
-and citations. Usage and latency describe answer generation. Citations carry
+The response includes `answer`, `citations`, `citation_issues`, `not_found`,
+`not_found_reason`, `usage`, `latency_ms`, `model` and `degraded_sources`.
+Inline markers such as `[2]` point to the corresponding `source_number`.
+Repeated citations appear once in the source list, in first-marker order.
+Use consecutive markers such as `[2][4]` for multiple sources. Direct quotes
+use straight double quotes or curly double quotes followed immediately by a
+single marker, as in `“the notice period” [2]`. Bracketed numbers within a quote
+are literal text.
+
+MESA removes invalid markers and strips quote delimiters from text it cannot
+verify verbatim against the cited revision span. The response preserves the
+rest of the answer and reports each change in `citation_issues` with a `code`
+and `source_number` when available. The codes include `unknown_source`,
+`invalid_marker`, `quote_without_marker` and `quote_not_in_passage`. For
+older model outputs with a valid flat source list and no inline markers,
+MESA adds those references at the end and reports `missing_inline_citations`.
+
+Retrieved text is wrapped as untrusted data in the prompt. An abstention
+returns `not_found: true` with an empty answer and citations. Citations carry
 a document ID, revision ID and revision number,
 character span and available validity bounds or PDF/XLSX location. Reopen the
 original passage through the document text endpoint using `revision_id`,
@@ -197,7 +211,7 @@ Optional MESA fields are `document_ids`, `valid_at`, `limit`, `max_tokens`
 `retrieval_mode`.
 
 The response includes an assistant message with a numbered source list,
-top-level `mesa_citations` and `mesa_not_found`, and token `usage`. With
+top-level `mesa_citations`, `mesa_citation_issues` and `mesa_not_found`, and token `usage`. With
 `stream: true`, the server sends one SSE chunk containing the assembled answer
 and the same metadata, followed by `[DONE]`.
 [Runnable example](getting-started.md#use-the-chat-endpoint)
