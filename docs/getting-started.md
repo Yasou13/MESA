@@ -164,6 +164,31 @@ A grounded answer includes citations. When the retrieved evidence cannot
 answer the question, MESA returns `not_found`. The library documents in this
 example contain opening hours and loan rules.
 
+## Browse and manage documents
+
+```bash
+mesa datasets
+mesa documents --dataset contracts
+mesa read doc123 --dataset contracts --start 0 --end 800
+mesa original doc123 --dataset contracts --output contract.pdf
+mesa search "renewal" --dataset contracts --valid-at 2026-01-01T00:00:00Z
+```
+
+`mesa read` includes character offsets and available page or sheet locations.
+Use `--revision-id` for a specific revision and `--json` for structured text
+or catalog output. The dataset selector applies to document commands,
+including `add`, `ask`, `summarize`, and `delete`.
+
+```bash
+mesa rename-document doc123 "Signed contract" --dataset contracts
+mesa rename-dataset "Archived contracts" --dataset contracts
+mesa delete-dataset --dataset contracts
+mesa reclaim
+```
+
+Dataset deletion purges the dataset's documents. Reclaim operates on the Core
+store and reports the result as JSON. [Purge and reclaim](security-and-privacy.md#document-purge-and-physical-reclaim)
+
 ## Summarize a document
 
 Pass the document ID reported by `mesa add`. Here, adding the same file again

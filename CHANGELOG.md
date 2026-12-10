@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results and support for up to four queries in one recall call.
 - **Gateway erasure:** Gateway-originated purges clear affected operation
   payloads, responses and caller keys from the gateway ledger.
+- **Local CLI reads and administration:** Added dataset and document listings,
+  revision text and original-file downloads, a dataset selector, and catalog
+  rename, delete and reclaim commands.
 
 - **Catalog management (D131):** Added `PATCH /v4/catalog/datasets/{dataset_id}`
   (display-name rename, `OWNER`), `PATCH /v4/documents/{document_id}` (title
