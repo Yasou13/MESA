@@ -435,7 +435,12 @@ async def _provision_mcp_profile(
     if api_key is None:
         access = AccessControl(str(policy_path))
         await access.initialize()
-        role = {"read": "READER", "write": "WRITER", "admin": "OWNER"}[profile]
+        role = {
+            "lite": "READER",
+            "read": "READER",
+            "write": "WRITER",
+            "admin": "OWNER",
+        }[profile]
         await access.grant_scope_role(
             principal_id,
             tenant_id=connection["tenant_id"],

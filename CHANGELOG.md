@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Stdio MCP reads:** Added the four-tool `lite` profile, opt-in compact read
+  results and support for up to four queries in one recall call.
+- **Gateway erasure:** Gateway-originated purges clear affected operation
+  payloads, responses and caller keys from the gateway ledger.
+
 - **Catalog management (D131):** Added `PATCH /v4/catalog/datasets/{dataset_id}`
   (display-name rename, `OWNER`), `PATCH /v4/documents/{document_id}` (title
   rename, `WRITER`), and `DELETE /v4/catalog/datasets/{dataset_id}` (`OWNER` or

@@ -258,7 +258,9 @@ _GATEWAY_OUTPUTS = {
 }
 
 
-def describe_tool(tool: types.Tool, *, gateway: bool = False) -> types.Tool:
+def describe_tool(
+    tool: types.Tool, *, gateway: bool = False, compact: bool = False
+) -> types.Tool:
     name = tool.name
     read = name not in WRITE_TOOLS | ADMIN_TOOLS
     annotations = types.ToolAnnotations(
@@ -278,17 +280,91 @@ def describe_tool(tool: types.Tool, *, gateway: bool = False) -> types.Tool:
                 "description": f"{description}. Use an ISO 8601 timestamp with a timezone.",
                 "examples": ["2026-01-01T00:00:00Z"],
             }
+    output_schema = (_GATEWAY_OUTPUTS if gateway else _OUTPUTS)[name]
+    if compact and name == "mesa_recall":
+        output_schema = {
+            **output_schema,
+            "properties": {
+                **output_schema["properties"],
+                "results": _array({**_HIT, "required": ["content"]}),
+            },
+        }
     return tool.model_copy(
         update={
             "title": _TITLES[name],
             "annotations": annotations,
-            "outputSchema": (_GATEWAY_OUTPUTS if gateway else _OUTPUTS)[name],
+            "outputSchema": output_schema,
         }
     )
 
 
-def tool_content(value: dict[str, Any]) -> list[types.TextContent]:
-    return [types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))]
+def tool_content(
+    value: dict[str, Any], *, compact: bool = False
+) -> list[types.TextContent]:
+    separators = (",", ":") if compact else None
+    return [
+        types.TextContent(
+            type="text",
+            text=json.dumps(value, ensure_ascii=False, separators=separators),
+        )
+    ]
+
+
+def compact_read_result(name: str, value: dict[str, Any]) -> dict[str, Any]:
+    if name == "mesa_recall":
+        fields = {"memory_id", "title", "revision_number", "score"}
+        value = {
+            **value,
+            "results": [
+                {
+                    key: item
+                    for key, item in hit.items()
+                    if key not in fields and item != ""
+                }
+                for hit in value["results"]
+            ],
+        }
+    elif name == "mesa_list_documents":
+        value = {
+            **value,
+            "documents": [
+                {
+                    key: document[key]
+                    for key in (
+                        "document_id",
+                        "dataset_id",
+                        "title",
+                        "status",
+                        "has_original",
+                    )
+                    if key in document
+                }
+                for document in value["documents"]
+            ],
+        }
+    elif name == "mesa_read_text":
+        value = _compact_text(value)
+    elif name == "mesa_read_passages":
+        value = {"passages": [_compact_text(passage) for passage in value["passages"]]}
+    return _omit_nulls(value)
+
+
+def _compact_text(passage: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: item
+        for key, item in passage.items()
+        if key not in {"revision_number", "status"}
+    }
+
+
+def _omit_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _omit_nulls(item) for key, item in value.items() if item is not None
+        }
+    if isinstance(value, list):
+        return [_omit_nulls(item) for item in value if item is not None]
+    return value
 
 
 def validate_tool_arguments(tool: types.Tool, arguments: dict[str, Any]) -> None:

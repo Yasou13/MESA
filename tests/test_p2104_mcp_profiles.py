@@ -161,7 +161,7 @@ async def test_local_configs_use_distinct_least_privilege_keys(
     rbac = AccessControl(str(storage / "rbac_policy.db"))
     secrets = {owner["api_key"]}
 
-    for profile, highest_role in (("read", 0), ("write", 1), ("admin", 2)):
+    for profile, highest_role in (("lite", 0), ("read", 0), ("write", 1), ("admin", 2)):
         args = cli._parser().parse_args(
             ["mcp", "config", "claude-code", "--profile", profile]
         )

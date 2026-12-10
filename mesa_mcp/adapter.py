@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from itertools import zip_longest
 from typing import Any
 
 from mesa_memory.security.input_validation import validate_write_payload
@@ -15,7 +16,8 @@ from .security import MEMORY_TYPES
 from .service import MemoryServiceProtocol, V4MemoryServiceProtocol
 
 _MAX_CONTENT_LENGTH = 20_000
-_MAX_QUERY_LENGTH = 2_000
+MAX_QUERY_LENGTH = 2_000
+MAX_RECALL_QUERIES = 4
 MAX_RECALL_LIMIT = 49
 MAX_DOCUMENTS_PAGE = 100
 MAX_TEXT_CHARS = 20_000
@@ -80,7 +82,7 @@ class MesaMCPAdapter:
         return response
 
     async def get_context(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        query = _required_string(arguments, "query", max_length=_MAX_QUERY_LENGTH)
+        query = _required_string(arguments, "query", max_length=MAX_QUERY_LENGTH)
         retrieval_mode = arguments.get("retrieval_mode", "single")
         if not isinstance(retrieval_mode, str) or retrieval_mode not in {
             "single",
@@ -223,10 +225,31 @@ class MesaMCPAdapter:
             )
         if arguments.get("use_session") not in (None, False):
             raise MCPError("INVALID_ARGUMENT", "This tool uses sessionless reads.")
-        query = _required_string(arguments, "query", max_length=_MAX_QUERY_LENGTH)
+        multi_query = "queries" in arguments
+        if multi_query == ("query" in arguments):
+            raise MCPError(
+                "INVALID_ARGUMENT", "Provide exactly one of query or queries."
+            )
+        if multi_query:
+            values = arguments["queries"]
+            if (
+                not isinstance(values, list)
+                or not 1 <= len(values) <= MAX_RECALL_QUERIES
+            ):
+                raise MCPError(
+                    "INVALID_ARGUMENT",
+                    f"queries must contain 1 to {MAX_RECALL_QUERIES} queries.",
+                )
+            queries = [
+                _required_string({"query": value}, "query", max_length=MAX_QUERY_LENGTH)
+                for value in values
+            ]
+        else:
+            queries = [
+                _required_string(arguments, "query", max_length=MAX_QUERY_LENGTH)
+            ]
         recall_kwargs: dict[str, Any] = {
             "dataset_id": dataset_id,
-            "query": query,
             "limit": (
                 _bounded_int(arguments, "limit", 1, MAX_RECALL_LIMIT)
                 if arguments.get("limit") is not None
@@ -241,15 +264,35 @@ class MesaMCPAdapter:
             recall_kwargs["dataset_ids"] = dataset_ids
         if document_ids is not None:
             recall_kwargs["document_ids"] = document_ids
-        raw = await self._v4_service.v4_recall(**recall_kwargs)
-        if isinstance(raw, dict):
-            raw_results = raw.get("results", [])
-            degraded_sources = list(raw.get("degraded_sources", []))
-            has_more = bool(raw.get("has_more", False))
+        if self._settings.output_mode == "compact":
+            recall_kwargs["include_titles"] = False
+        elif multi_query:
+            recall_kwargs["title_cache"] = {}
+        result_batches = []
+        degraded_sources = []
+        has_more = False
+        for query in dict.fromkeys(queries):
+            raw = await self._v4_service.v4_recall(query=query, **recall_kwargs)
+            if isinstance(raw, dict):
+                result_batches.append(raw.get("results", []))
+                degraded_sources.extend(raw.get("degraded_sources", []))
+                has_more |= bool(raw.get("has_more", False))
+            else:
+                result_batches.append(raw)
+                degraded_sources.extend(getattr(raw, "degraded_sources", []))
+                has_more |= bool(getattr(raw, "has_more", False))
+        if multi_query:
+            unique = {}
+            for rank in zip_longest(*result_batches):
+                for item in rank:
+                    if item is not None:
+                        unique.setdefault(_passage_key(item), item)
+            limit = recall_kwargs["limit"] or self._settings.search_default_limit
+            has_more |= len(unique) > limit
+            raw_results = list(unique.values())[:limit]
+            degraded_sources = list(dict.fromkeys(degraded_sources))
         else:
-            raw_results = raw
-            degraded_sources = list(getattr(raw, "degraded_sources", []))
-            has_more = bool(getattr(raw, "has_more", False))
+            raw_results = result_batches[0]
 
         wrapped_results = []
         for item in raw_results:
@@ -378,7 +421,7 @@ class MesaMCPAdapter:
     async def mesa_ask(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not self._v4_service:
             raise MCPError("UNIMPLEMENTED", "V4 service is not enabled")
-        question = _required_string(arguments, "question", max_length=_MAX_QUERY_LENGTH)
+        question = _required_string(arguments, "question", max_length=MAX_QUERY_LENGTH)
         dataset_id = arguments.get("dataset_id")
         dataset_ids = arguments.get("dataset_ids")
         if dataset_ids is not None:
@@ -587,6 +630,21 @@ def _text_request(arguments: Any) -> tuple[str | None, str, str, int, int]:
 
 def _wrap_text(field: str, value: str) -> str:
     return render_untrusted_memory([("Source Evidence", [{field: value}])])
+
+
+def _passage_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    scope = (item.get("dataset_id"), item.get("document_id"), item.get("revision_id"))
+    span = item.get("span")
+    if (
+        scope[1]
+        and scope[2]
+        and isinstance(span, dict)
+        and {"start", "end"} <= span.keys()
+    ):
+        return (*scope, "span", span["start"], span["end"])
+    if item.get("chunk_id"):
+        return (*scope, "chunk", item["chunk_id"])
+    return (*scope, "content", item.get("content"))
 
 
 def wrap_evidence_fields(value: Any) -> Any:

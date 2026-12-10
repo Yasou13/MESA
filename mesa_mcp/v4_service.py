@@ -447,7 +447,10 @@ class MesaHttpV4Service:
             raise _map_exception(exc) from exc
         results = resp.get("results", [])
         hits = [_typed_result(item) for item in results[:limit]]
-        await self._add_search_titles(hits, tenant_id, workspace_id)
+        if kwargs.get("include_titles", True):
+            await self._add_search_titles(
+                hits, tenant_id, workspace_id, cache=kwargs.get("title_cache")
+            )
         return RecallResults(
             hits,
             degraded_sources=resp.get("degraded_sources", []),
@@ -455,7 +458,12 @@ class MesaHttpV4Service:
         )
 
     async def _add_search_titles(
-        self, hits: list[dict[str, Any]], tenant_id: str, workspace_id: str
+        self,
+        hits: list[dict[str, Any]],
+        tenant_id: str,
+        workspace_id: str,
+        *,
+        cache: dict[tuple[str, str], str | None] | None = None,
     ) -> None:
         by_document: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for hit in hits:
@@ -465,7 +473,10 @@ class MesaHttpV4Service:
                 and hit.get("document_id")
             ):
                 key = (hit["dataset_id"], hit["document_id"])
-                by_document.setdefault(key, []).append(hit)
+                if cache is not None and key in cache:
+                    hit["title"] = cache[key]
+                else:
+                    by_document.setdefault(key, []).append(hit)
         if not by_document:
             return
 
@@ -474,6 +485,7 @@ class MesaHttpV4Service:
         semaphore = asyncio.Semaphore(6)
 
         async def update_title(dataset_id: str, document_id: str) -> None:
+            key = (dataset_id, document_id)
             async with semaphore:
                 try:
                     doc = await self._http_client.get_document(
@@ -483,11 +495,16 @@ class MesaHttpV4Service:
                         document_id=document_id,
                     )
                 except MesaAPIError as exc:
-                    if exc.status_code == 404:
-                        return  # A source can be purged after search.
-                    raise
-                for hit in by_document[dataset_id, document_id]:
-                    hit["title"] = doc.get("title")
+                    if exc.status_code != 404:
+                        raise
+                    if cache is not None:
+                        cache[key] = None
+                    return  # A source can be purged after search.
+                title = doc.get("title")
+                if cache is not None:
+                    cache[key] = title
+                for hit in by_document[key]:
+                    hit["title"] = title
 
         try:
             await asyncio.gather(*(update_title(*key) for key in by_document))

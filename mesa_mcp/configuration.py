@@ -16,8 +16,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
-MCPProfile = Literal["read", "write", "admin"]
-MCP_PROFILES = ("read", "write", "admin")
+MCPProfile = Literal["lite", "read", "write", "admin"]
+MCP_PROFILES = ("lite", "read", "write", "admin")
+LITE_TOOLS = frozenset(
+    {"mesa_recall", "mesa_read_passages", "mesa_read_text", "mesa_list_documents"}
+)
 WRITE_TOOLS = frozenset({"mesa_remember", "mesa_improve"})
 ADMIN_TOOLS = frozenset(
     {"mesa_forget", "mesa_rollback", "mesa_replay", "mesa_create_dataset"}
@@ -45,6 +48,8 @@ def warn_removed_mcp_env_vars() -> None:
 
 
 def tool_in_profile(name: str, profile: MCPProfile) -> bool:
+    if profile == "lite":
+        return name in LITE_TOOLS
     if name in ADMIN_TOOLS:
         return profile == "admin"
     return name not in WRITE_TOOLS or profile != "read"
@@ -69,6 +74,9 @@ class MCPSettings(BaseSettings):
     base_url: str = Field(default="http://localhost:8000", alias="MESA_BASE_URL")
     api_key: str | None = Field(default=None, alias="MESA_API_KEY", repr=False)
     profile: MCPProfile = Field(default="read", alias="MESA_MCP_PROFILE")
+    output_mode: Literal["full", "compact"] = Field(
+        default="full", alias="MESA_MCP_OUTPUT_MODE"
+    )
     confirm_destructive: bool = Field(
         default=True, alias="MESA_MCP_CONFIRM_DESTRUCTIVE"
     )

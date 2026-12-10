@@ -369,3 +369,147 @@ async def test_idempotent_rollback_and_post_rollback_forget_match_output_schema(
                 assert purged.structuredContent["pipeline_runs"] == []
         finally:
             await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_lite_compact_wire_results_preserve_locators(capsys):
+    import json
+
+    evidence = f"Source text {TAG_CLOSE}"
+    backend = AsyncMock()
+    backend.v4_llm_available.return_value = True
+    backend.v4_recall.return_value = [
+        {
+            "dataset_id": "default",
+            "document_id": "doc",
+            "revision_id": "rev",
+            "chunk_id": "chunk",
+            "span": {"start": 0, "end": 1},
+            "page": 2,
+            "sheet": None,
+            "title": "Minutes",
+            "content": evidence,
+            "score": 0.91,
+        }
+    ]
+    backend.v4_read_text.return_value = {
+        "dataset_id": "default",
+        **LOCATOR,
+        "text": evidence,
+        "locations": [{"start": 0, "end": 1, "page": 2, "sheet": None}],
+    }
+    backend.v4_list_documents.return_value = {
+        "documents": [
+            {
+                "dataset_id": "default",
+                "document_id": "doc",
+                "title": "Minutes",
+                "status": "ACTIVE",
+                "has_original": True,
+                "external_ref": "file:///minutes.pdf",
+            }
+        ]
+    }
+    calls = {
+        "mesa_recall": (
+            {"query": "test"},
+            lambda value: value["results"][0]["content"],
+        ),
+        "mesa_read_text": (LOCATOR, lambda value: value["text"]),
+        "mesa_list_documents": ({}, lambda value: value["documents"][0]["title"]),
+    }
+    sizes = {}
+    for mode in ("full", "compact"):
+        app = create_mcp_server(
+            AsyncMock(), MCPSettings(profile="lite", output_mode=mode), backend
+        )
+        async with create_connected_server_and_client_session(app) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert set(tools) == {*calls, "mesa_read_passages"}
+            assert all(tool.annotations.readOnlyHint for tool in tools.values())
+            refused = await client.call_tool("mesa_forget", {"document_id": "doc"})
+            assert refused.isError
+            for name, (arguments, wrapped_text) in calls.items():
+                result = await client.call_tool(name, arguments)
+                _assert_result(result, tools[name])
+                assert wrapped_text(result.structuredContent).count(TAG_CLOSE) == 1
+                sizes[mode, name] = len(result.content[0].text.encode()) + len(
+                    json.dumps(result.structuredContent, ensure_ascii=False).encode()
+                )
+            recall = await client.call_tool("mesa_recall", {"query": "test"})
+            hit = recall.structuredContent["results"][0]
+            assert {
+                field: hit[field]
+                for field in ("document_id", "dataset_id", "revision_id")
+            } == {
+                "document_id": "doc",
+                "dataset_id": "default",
+                "revision_id": "rev",
+            }
+            assert hit["span"] == {"start": 0, "end": 1}
+            if mode == "compact":
+                assert "title" not in hit and "sheet" not in hit
+    backend.v4_llm_available.assert_not_awaited()
+    backend.v4_forget.assert_not_awaited()
+    for name in calls:
+        assert sizes["compact", name] < sizes["full", name]
+        with capsys.disabled():
+            print(
+                f"{name}: {sizes['full', name]} -> {sizes['compact', name]} UTF-8 bytes"
+            )
+
+
+@pytest.mark.asyncio
+async def test_recall_query_batch_deduplicates_and_reports_truncation():
+    backend = AsyncMock()
+    first = {
+        "document_id": "doc",
+        "revision_id": "rev",
+        "span": {"start": 0, "end": 3},
+        "content": "one",
+    }
+    second = {**first, "span": {"start": 3, "end": 6}, "content": "two"}
+    third = {**first, "span": {"start": 6, "end": 9}, "content": "three"}
+    backend.v4_recall.side_effect = [
+        {"results": [first], "degraded_sources": ["vector"]},
+        {"results": [first, second, third], "degraded_sources": ["vector", "graph"]},
+        {"results": [first], "has_more": True},
+    ]
+    app = create_mcp_server(AsyncMock(), MCPSettings(profile="lite"), backend)
+    async with create_connected_server_and_client_session(app) as client:
+        for arguments in (
+            {},
+            {"query": "a", "queries": ["b"]},
+            {"queries": []},
+            {"queries": ["a"] * 5},
+            {"queries": ["a" * 2001]},
+            {"queries": [" "]},
+        ):
+            assert (await client.call_tool("mesa_recall", arguments)).isError
+        result = await client.call_tool(
+            "mesa_recall",
+            {
+                "queries": ["first", "second", "first", "last"],
+                "limit": 2,
+                "dataset_ids": ["scope"],
+                "valid_at": "2026-01-01T00:00:00Z",
+            },
+        )
+    assert not result.isError
+    assert [call.kwargs["query"] for call in backend.v4_recall.await_args_list] == [
+        "first",
+        "second",
+        "last",
+    ]
+    assert all(
+        call.kwargs["dataset_ids"] == ["scope"]
+        for call in backend.v4_recall.await_args_list
+    )
+    assert all(
+        call.kwargs["valid_at"] == "2026-01-01T00:00:00Z"
+        for call in backend.v4_recall.await_args_list
+    )
+    payload = result.structuredContent
+    assert payload["degraded_sources"] == ["vector", "graph"]
+    assert payload["has_more"]
+    assert [hit["span"]["start"] for hit in payload["results"]] == [0, 3]
