@@ -190,7 +190,8 @@ def start_command(args: argparse.Namespace) -> None:
 def _scoped_mesa(args: argparse.Namespace) -> Mesa:
     from mesa_client import Mesa
 
-    return Mesa(dataset_id=getattr(args, "dataset", None))
+    dataset_id = getattr(args, "dataset", None)
+    return Mesa(dataset_id=dataset_id) if dataset_id is not None else Mesa()
 
 
 def add_command(args: argparse.Namespace) -> None:
@@ -258,17 +259,21 @@ def search_command(args: argparse.Namespace) -> None:
 
 
 def ask_command(args: argparse.Namespace) -> None:
+    validity_window = {
+        field: value
+        for field in ("valid_from", "valid_to")
+        if (value := getattr(args, field, None)) is not None
+    }
     mesa = _scoped_mesa(args)
     try:
         resp = mesa.ask(
             args.question,
             document_ids=args.document_id or None,
             valid_at=args.valid_at,
-            valid_from=getattr(args, "valid_from", None),
-            valid_to=getattr(args, "valid_to", None),
             limit=args.limit,
             expand=args.expand,
             retrieval_mode=args.retrieval_mode,
+            **validity_window,
         )
     finally:
         mesa.close()
