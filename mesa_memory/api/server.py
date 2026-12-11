@@ -243,7 +243,8 @@ async def _consume_combined_durable_work_once(
             worker_id=worker_id,
             claim_token=str(dispatch["claim_token"]),
             outcome=status[:120],
-            side_effect_verified=status.split(":", 1)[0] in {"processed", "rejected"},
+            side_effect_verified=status.split(":", 1)[0]
+            in {"processed", "rejected", "PURGED"},
         )
 
     if isinstance(dao, MemoryDAO):

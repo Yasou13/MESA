@@ -502,3 +502,80 @@ async def test_upgraded_legacy_ids_rekeyed_and_unattributable_legacy_reported(mo
         assert _sqlite_text_hits(database, legacy_id) == {}
         # Unattributable legacy record was reported, NOT guessed/deleted by free-text match.
         assert _sqlite_text_hits(database, unattr_marker) != {}
+
+
+@pytest.mark.asyncio
+async def test_pre_drain_purge_finalizes_dispatch_and_hashes_purged_prefixed_ids(
+    model_runtime,
+):
+    """Purging before cold-path drain finalizes queued dispatches and hashes 'purged:' caller IDs."""
+    caller_doc = "purged:SECRET_CALLER_DOC_999"
+    caller_idem = "purged:SECRET_CALLER_IDEM_999"
+    body_marker = "SECRET_PRE_DRAIN_BODY_999"
+
+    async with model_runtime() as env:
+        await _grant_lifecycle_permissions()
+        ingest = await env.client.post(
+            "/v4/documents",
+            headers={"Idempotency-Key": caller_idem},
+            json={
+                "session_id": env.session_id,
+                "dataset_id": "main",
+                "document_id": caller_doc,
+                "title": "Pre-Drain Secret",
+                "source_ref": "file:///pre_drain_secret_999.txt",
+                "content": f"{body_marker} confidential text.",
+            },
+        )
+        assert ingest.status_code == 202, ingest.text
+
+        # Purge immediately BEFORE running _consume so dispatch_queue is still ENQUEUED.
+        purge1 = await env.client.delete(
+            f"/v4/catalog/documents/{caller_doc}",
+            params={
+                "tenant_id": "model-tenant",
+                "workspace_id": "default",
+                "dataset_id": "main",
+            },
+        )
+        assert purge1.status_code == 202, purge1.text
+
+        # Idempotent re-purge succeeds without double-hashing the fenced tombstone key.
+        purge2 = await env.client.delete(
+            f"/v4/catalog/documents/{caller_doc}",
+            params={
+                "tenant_id": "model-tenant",
+                "workspace_id": "default",
+                "dataset_id": "main",
+            },
+        )
+        assert purge2.status_code == 202, purge2.text
+
+        await _consume(env, 6)
+
+        database = server.state.runtime_profile.storage_root / "mesa.db"
+        assert _sqlite_text_hits(database, "SECRET_CALLER_") == {}
+        assert _sqlite_text_hits(database, body_marker) == {}
+
+        async with env.dao._sql.connection() as db:
+            bad_dispatches = await (
+                await db.execute(
+                    "SELECT COUNT(*) FROM dispatch_queue WHERE state != 'FINALIZED'"
+                )
+            ).fetchone()
+        assert bad_dispatches[0] == 0
+
+        # Fenced write with either the caller document ID or caller idempotency key still returns 409.
+        resurrect = await env.client.post(
+            "/v4/documents",
+            headers={"Idempotency-Key": caller_idem},
+            json={
+                "session_id": env.session_id,
+                "dataset_id": "main",
+                "document_id": caller_doc,
+                "title": "Resurrect",
+                "source_ref": "file:///resurrect.txt",
+                "content": "Should be fenced.",
+            },
+        )
+        assert resurrect.status_code == 409, resurrect.text

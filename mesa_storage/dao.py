@@ -3168,9 +3168,14 @@ class MemoryDAO:
                     f"WHERE tenant_id = ? AND kind = 'chunk' AND physical_id IN ({chunk_marks})",
                     (tenant_id, *old_chunk_ids),
                 )
-            fenced_doc_ext = self._catalog.purged_document_external_id(
-                hmac_key, tenant_id=tenant_id, external_id=current_doc_ext
-            )
+            if str(doc_row["status"]).upper() == "PURGED" and self._catalog.is_fenced_tombstone_key(
+                current_doc_ext
+            ):
+                fenced_doc_ext = current_doc_ext
+            else:
+                fenced_doc_ext = self._catalog.purged_document_external_id(
+                    hmac_key, tenant_id=tenant_id, external_id=current_doc_ext
+                )
             await db.execute(
                 "DELETE FROM v4_catalog_identities "
                 "WHERE tenant_id = ? AND kind = 'document' AND physical_id = ?",
@@ -3225,8 +3230,19 @@ class MemoryDAO:
                         (raw_log_payload, admission["raw_log_id"], admission["agent_id"]),
                     )
                     await db.execute(
-                        "UPDATE dispatch_queue SET payload_bytes = 0, last_error_class = NULL "
+                        "UPDATE dispatch_queue SET "
+                        "state = 'FINALIZED', "
+                        "claim_token = NULL, claimed_by = NULL, lease_expires_at = NULL, "
+                        "payload_bytes = 0, last_error_class = NULL "
                         "WHERE payload_reference = ? AND agent_id = ?",
+                        (admission["raw_log_id"], admission["agent_id"]),
+                    )
+                    await db.execute(
+                        "UPDATE dispatch_completion_receipts SET outcome = 'PURGED' "
+                        "WHERE queue_record_id IN ("
+                        "  SELECT queue_record_id FROM dispatch_queue "
+                        "  WHERE payload_reference = ? AND agent_id = ?"
+                        ")",
                         (admission["raw_log_id"], admission["agent_id"]),
                     )
                     await db.execute(
@@ -3251,20 +3267,26 @@ class MemoryDAO:
             if all_mutation_ids:
                 mut_marks = ",".join("?" for _ in all_mutation_ids)
                 async with db.execute(
-                    "SELECT tenant_id, agent_id, dataset_id, operation_type, idempotency_key "
+                    "SELECT tenant_id, agent_id, dataset_id, operation_type, idempotency_key, state "
                     f"FROM v4_idempotency_receipts WHERE mutation_id IN ({mut_marks})",
                     all_mutation_ids,
                 ) as cursor:
                     receipts = [dict(row) for row in await cursor.fetchall()]
                 for rec in receipts:
-                    fenced_idem = self._catalog.purged_idempotency_key(
-                        hmac_key,
-                        tenant_id=str(rec["tenant_id"]),
-                        agent_id=str(rec["agent_id"]),
-                        dataset_id=str(rec["dataset_id"]),
-                        operation_type=str(rec["operation_type"]),
-                        idempotency_key=str(rec["idempotency_key"]),
-                    )
+                    raw_idem = str(rec["idempotency_key"])
+                    if str(rec["state"]).upper() == "PURGED" and self._catalog.is_fenced_tombstone_key(
+                        raw_idem
+                    ):
+                        fenced_idem = raw_idem
+                    else:
+                        fenced_idem = self._catalog.purged_idempotency_key(
+                            hmac_key,
+                            tenant_id=str(rec["tenant_id"]),
+                            agent_id=str(rec["agent_id"]),
+                            dataset_id=str(rec["dataset_id"]),
+                            operation_type=str(rec["operation_type"]),
+                            idempotency_key=raw_idem,
+                        )
                     await db.execute(
                         "DELETE FROM v4_idempotency_receipts "
                         "WHERE tenant_id = ? AND agent_id = ? AND dataset_id = ? "

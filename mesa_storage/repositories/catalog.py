@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import uuid
 from typing import Any, Protocol
@@ -13,6 +14,7 @@ from mesa_storage.sqlite_engine import AsyncEngine
 
 _TOMBSTONE_HMAC_SETTING_KEY = "_mesa_tombstone_hmac_key"
 PURGED_EXTERNAL_ID_PREFIX = "purged:"
+_FENCED_TOMBSTONE_RE = re.compile(r"^purged:[0-9a-f]{64}$")
 
 
 class CatalogIdentityNotFoundError(ValueError):
@@ -108,12 +110,15 @@ class CatalogRepository:
         return key
 
     @staticmethod
+    def is_fenced_tombstone_key(value: str) -> bool:
+        """Return True iff ``value`` has the exact shape of a keyed tombstone digest."""
+        return bool(_FENCED_TOMBSTONE_RE.fullmatch(value))
+
+    @staticmethod
     def purged_document_external_id(
         key: bytes, *, tenant_id: str, external_id: str
     ) -> str:
         """Derive a non-reversible per-store fenced lookup key for a purged document."""
-        if external_id.startswith(PURGED_EXTERNAL_ID_PREFIX):
-            return external_id
         digest = hmac.new(
             key,
             f"doc:{tenant_id}:{external_id}".encode("utf-8"),
@@ -132,8 +137,6 @@ class CatalogRepository:
         idempotency_key: str,
     ) -> str:
         """Derive a non-reversible per-store fenced lookup key for a purged receipt."""
-        if idempotency_key.startswith(PURGED_EXTERNAL_ID_PREFIX):
-            return idempotency_key
         digest = hmac.new(
             key,
             (
