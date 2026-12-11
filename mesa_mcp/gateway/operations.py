@@ -1050,7 +1050,7 @@ def _operation_result_payload(operation: dict[str, Any]) -> dict[str, Any]:
 
 
 def _operation_response(operation: dict[str, Any]) -> dict[str, Any]:
-    if not operation["payload_encrypted"]:
+    if operation.get("payload_encrypted") == b"":
         return {
             "operation_id": operation["operation_id"],
             "status": operation["status"],
