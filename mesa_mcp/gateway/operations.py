@@ -718,6 +718,8 @@ class GatewayOperationService:
                     (operation_id,),
                 )
             await db.commit()
+        if hasattr(self._engine, "checkpoint"):
+            await self._engine.checkpoint("TRUNCATE")
 
     def _targets_document(self, operation: dict[str, Any], document_id: str) -> bool:
         if _operation_result_payload(operation).get("document_id") == document_id:

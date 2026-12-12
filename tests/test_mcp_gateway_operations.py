@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -382,6 +383,18 @@ async def test_gateway_forget_erases_related_rows_and_keeps_state(gateway):
         assert approval["payload_encrypted"] is None and approval["payload_hash"] == ""
         assert approval["decision_reason"] is None and approval["status"] != "PENDING"
     assert await service.operation_status("antigravity", other["operation_id"]) == other
+    for suffix in ("", "-wal"):
+        disk_file = Path(f"{service._engine.db_path}{suffix}")
+        if disk_file.exists():
+            raw = disk_file.read_bytes()
+            for marker in (
+                document_id.encode("utf-8"),
+                b"private-write-key",
+                b"private-improve-key",
+                b"private-forget-key",
+                b"private-pipeline",
+            ):
+                assert marker not in raw, f"{marker!r} survived in {disk_file.name}"
     assert await submit(
         "mesa_forget", document_id=document_id, idempotency_key=key
     ) == {
