@@ -236,3 +236,85 @@ async def test_reclaim_reports_busy_wal_reader_and_enforces_owner_auth(model_run
         assert clean_body["verified"] is True
         assert clean_body["status"] == "completed"
         assert clean_body["not_removed"] == []
+
+
+@pytest.mark.asyncio
+async def test_reclaim_removes_terminal_sibling_work_root_backups_and_protects_active_or_foreign(
+    model_runtime,
+):
+    """Runbook rebuild backups live in sibling <trusted_root>/rebuild-work/<op_id>/backup."""
+    async with model_runtime(MESA_EMBEDDING_ENABLED=False) as env:
+        await _grant_lifecycle_permissions()
+        await server.state.access_control.grant_scope_role(
+            "model-principal", tenant_id="model-tenant", role="OWNER"
+        )
+        storage_root = server.state.runtime_profile.storage_root.resolve()
+        sibling_work = storage_root.parent / "rebuild-work"
+
+        done_backup = sibling_work / "op-completed-1" / "backup"
+        active_backup = sibling_work / "op-running-2" / "backup"
+        foreign_backup = sibling_work / "op-foreign-store" / "backup"
+        unrelated_sibling = storage_root.parent / "unrelated-operator-dir"
+        for bdir in (done_backup, active_backup, foreign_backup):
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / MANIFEST_NAME).write_text(
+                json.dumps({"files": [{"path": "mesa.db"}]}), encoding="utf-8"
+            )
+            (bdir / "mesa.db").write_bytes(b"pre-purge snapshot")
+        unrelated_sibling.mkdir(parents=True, exist_ok=True)
+        (unrelated_sibling / "keep.txt").write_text("keep", encoding="utf-8")
+
+        payload_hash = "a" * 64
+        async with env.dao._sql.transaction() as db:
+            await db.execute(
+                "INSERT INTO system_operations "
+                "(operation_id, operation_kind, scope_kind, scope_key, "
+                "requested_by_principal_id, idempotency_key, payload_hash, state) "
+                "VALUES ('op-completed-1', 'PROJECTION_REBUILD', 'STORAGE_ROOT', 'default', "
+                "'model-principal', 'idem-op-1', ?, 'COMPLETED')",
+                (payload_hash,),
+            )
+            await db.execute(
+                "INSERT INTO system_operations "
+                "(operation_id, operation_kind, scope_kind, scope_key, "
+                "requested_by_principal_id, idempotency_key, payload_hash, state) "
+                "VALUES ('op-running-2', 'PROJECTION_REBUILD', 'STORAGE_ROOT', 'default', "
+                "'model-principal', 'idem-op-2', ?, 'RUNNING')",
+                (payload_hash,),
+            )
+            await db.commit()
+
+        resp1 = await env.client.post(
+            "/v4/admin/reclaim", json={"tenant_id": "model-tenant"}
+        )
+        assert resp1.status_code == 200, resp1.text
+        body1 = resp1.json()
+        assert "rebuild-work/op-completed-1/backup" in body1["removed"]["rebuild_backups"]
+        assert not done_backup.exists()
+        assert active_backup.is_dir()
+        assert foreign_backup.is_dir()
+        assert (unrelated_sibling / "keep.txt").is_file()
+        assert body1["verified"] is False
+        assert any(
+            item["component"] == "rebuild_backup"
+            and item["target"] == "rebuild-work/op-running-2/backup"
+            and item["reason"] == "active_rebuild_operation"
+            for item in body1["not_removed"]
+        )
+
+        # Once op-running-2 finishes, reclaim removes its backup while still leaving foreign/unrelated dirs untouched.
+        async with env.dao._sql.transaction() as db:
+            await db.execute(
+                "UPDATE system_operations SET state = 'COMPLETED' WHERE operation_id = 'op-running-2'"
+            )
+            await db.commit()
+        resp2 = await env.client.post(
+            "/v4/admin/reclaim", json={"tenant_id": "model-tenant"}
+        )
+        assert resp2.status_code == 200, resp2.text
+        body2 = resp2.json()
+        assert body2["verified"] is True
+        assert "rebuild-work/op-running-2/backup" in body2["removed"]["rebuild_backups"]
+        assert not active_backup.exists()
+        assert foreign_backup.is_dir()
+        assert (unrelated_sibling / "keep.txt").is_file()

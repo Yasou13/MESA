@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     from mesa_storage.dao import MemoryDAO
 
 logger = logging.getLogger("MESA_Reclaim")
+
+_SAFE_OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TERMINAL_REBUILD_STATES = frozenset({"COMPLETED", "FINAL_FAILED", "CANCELLED"})
 
 
 def _safe_child_path(root: Path, relative_path: str) -> Path | None:
@@ -67,6 +71,9 @@ def _remove_path(path: Path) -> bool:
 def _reclaim_rebuild_backups_on_disk(
     storage_root: Path,
     extra_work_roots: Sequence[Path],
+    *,
+    terminal_operation_ids: frozenset[str] = frozenset(),
+    active_operation_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[dict[str, str]]]:
     """Delete MESA-made rebuild backup snapshots under safe rebuild directories."""
     removed: list[str] = []
@@ -80,15 +87,19 @@ def _reclaim_rebuild_backups_on_disk(
 
     env_work = os.environ.get("MESA_REBUILD_WORK_ROOT", "").strip()
     seen_roots = {r for r, _ in candidate_roots}
-    for raw_root in (*extra_work_roots, *( [Path(env_work)] if env_work else [] )):
+    for raw_root in (*extra_work_roots, *([Path(env_work)] if env_work else [])):
         try:
-            resolved = Path(raw_root).resolve()
+            resolved = Path(raw_root)
+            if resolved.is_symlink():
+                continue
+            resolved = resolved.resolve()
         except OSError:
             continue
         if resolved.is_dir() and resolved not in seen_roots:
             seen_roots.add(resolved)
             candidate_roots.append((resolved, resolved.name))
 
+    seen_backup_dirs: set[Path] = set()
     for work_root, label in candidate_roots:
         for child in sorted(work_root.iterdir()):
             if child.is_symlink():
@@ -101,9 +112,69 @@ def _reclaim_rebuild_backups_on_disk(
                 if _is_mesa_rebuild_backup(nested_backup):
                     backup_dirs.append(nested_backup)
             for bdir in backup_dirs:
+                seen_backup_dirs.add(bdir.resolve())
                 rel = f"{label}/{bdir.relative_to(work_root).as_posix()}"
+                if child.name in active_operation_ids:
+                    not_removed.append(
+                        {
+                            "component": "rebuild_backup",
+                            "target": rel,
+                            "reason": "active_rebuild_operation",
+                        }
+                    )
+                    continue
                 try:
                     if _remove_path(bdir):
+                        removed.append(rel)
+                except Exception as exc:
+                    not_removed.append(
+                        {
+                            "component": "rebuild_backup",
+                            "target": rel,
+                            "reason": type(exc).__name__,
+                        }
+                    )
+
+    # Rebuild preparation forbids work_root inside storage_root; the runbook places
+    # --work-root as a sibling under trusted_root (e.g. <trusted_root>/rebuild-work/<op_id>/backup).
+    # Only touch directories matching operation_ids recorded in THIS store's system_operations.
+    known_op_ids = sorted(
+        op_id
+        for op_id in (terminal_operation_ids | active_operation_ids)
+        if _SAFE_OPERATION_ID_RE.fullmatch(op_id)
+    )
+    trusted_parent = resolved_storage.parent
+    if known_op_ids and trusted_parent != resolved_storage:
+        for sibling_name in ("rebuild-work", "rebuild_work", "rebuild_backups", "work"):
+            sibling_root = trusted_parent / sibling_name
+            if not sibling_root.is_dir() or sibling_root.is_symlink():
+                continue
+            resolved_sibling = sibling_root.resolve()
+            if resolved_sibling in seen_roots:
+                continue
+            for op_id in known_op_ids:
+                op_dir = sibling_root / op_id
+                if not op_dir.is_dir() or op_dir.is_symlink():
+                    continue
+                nested_backup = op_dir / "backup"
+                if not _is_mesa_rebuild_backup(nested_backup):
+                    continue
+                resolved_bdir = nested_backup.resolve()
+                if resolved_bdir in seen_backup_dirs:
+                    continue
+                seen_backup_dirs.add(resolved_bdir)
+                rel = f"{sibling_name}/{op_id}/backup"
+                if op_id in active_operation_ids:
+                    not_removed.append(
+                        {
+                            "component": "rebuild_backup",
+                            "target": rel,
+                            "reason": "active_rebuild_operation",
+                        }
+                    )
+                    continue
+                try:
+                    if _remove_path(nested_backup):
                         removed.append(rel)
                 except Exception as exc:
                     not_removed.append(
@@ -210,6 +281,25 @@ async def run_physical_reclaim(
                     "SELECT COUNT(*) FROM pending_original_deletes"
                 ) as cursor:
                     pending_original_deletes = int((await cursor.fetchone())[0])
+                async with db.execute(
+                    "SELECT operation_id, state FROM system_operations "
+                    "WHERE operation_kind = 'PROJECTION_REBUILD'"
+                ) as cursor:
+                    rebuild_ops = [
+                        (str(row[0]), str(row[1]).upper())
+                        for row in await cursor.fetchall()
+                        if row[0]
+                    ]
+                terminal_rebuild_op_ids = frozenset(
+                    op_id
+                    for op_id, state in rebuild_ops
+                    if state in _TERMINAL_REBUILD_STATES
+                )
+                active_rebuild_op_ids = frozenset(
+                    op_id
+                    for op_id, state in rebuild_ops
+                    if state not in _TERMINAL_REBUILD_STATES
+                )
 
             # 3. Compact LanceDB, drop old table versions, and verify purged IDs in all remaining versions.
             vec_reclaim_fn = getattr(dao._vec, "reclaim_versions", None)
@@ -314,7 +404,12 @@ async def run_physical_reclaim(
 
             # 5. Delete MESA-made rebuild backups and leftover kuzu_db files.
             removed_backups, backup_errors = await asyncio.to_thread(
-                _reclaim_rebuild_backups_on_disk, root, tuple(rebuild_work_roots)
+                lambda: _reclaim_rebuild_backups_on_disk(
+                    root,
+                    tuple(rebuild_work_roots),
+                    terminal_operation_ids=terminal_rebuild_op_ids,
+                    active_operation_ids=active_rebuild_op_ids,
+                )
             )
             not_removed.extend(backup_errors)
 
