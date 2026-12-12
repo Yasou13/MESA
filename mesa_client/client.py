@@ -752,7 +752,7 @@ class MesaV4Client(MesaClient):
     ) -> dict[str, Any]:
         return self._request(
             "PATCH",
-            f"/v4/catalog/datasets/{dataset_id}",
+            f"/v4/catalog/datasets/{quote(dataset_id, safe='')}",
             json={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,
@@ -769,7 +769,7 @@ class MesaV4Client(MesaClient):
     ) -> dict[str, Any]:
         return self._request(
             "DELETE",
-            f"/v4/catalog/datasets/{dataset_id}",
+            f"/v4/catalog/datasets/{quote(dataset_id, safe='')}",
             params={"tenant_id": tenant_id, "workspace_id": workspace_id},
         )
 
@@ -784,7 +784,7 @@ class MesaV4Client(MesaClient):
     ) -> dict[str, Any]:
         return self._request(
             "PATCH",
-            f"/v4/documents/{document_id}",
+            f"/v4/documents/{quote(document_id, safe='')}",
             json={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,
@@ -1067,7 +1067,7 @@ class MesaV4Client(MesaClient):
     ) -> dict[str, Any]:
         return self._request(
             "DELETE",
-            f"/v4/catalog/documents/{document_id}",
+            f"/v4/catalog/documents/{quote(document_id, safe='')}",
             params={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,
@@ -1502,7 +1502,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
     ) -> dict[str, Any]:
         return await self._request(
             "PATCH",
-            f"/v4/catalog/datasets/{dataset_id}",
+            f"/v4/catalog/datasets/{quote(dataset_id, safe='')}",
             json={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,
@@ -1519,7 +1519,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
     ) -> dict[str, Any]:
         return await self._request(
             "DELETE",
-            f"/v4/catalog/datasets/{dataset_id}",
+            f"/v4/catalog/datasets/{quote(dataset_id, safe='')}",
             params={"tenant_id": tenant_id, "workspace_id": workspace_id},
         )
 
@@ -1534,7 +1534,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
     ) -> dict[str, Any]:
         return await self._request(
             "PATCH",
-            f"/v4/documents/{document_id}",
+            f"/v4/documents/{quote(document_id, safe='')}",
             json={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,
@@ -1817,7 +1817,7 @@ class AsyncMesaV4Client(AsyncMesaClient):
     ) -> dict[str, Any]:
         return await self._request(
             "DELETE",
-            f"/v4/catalog/documents/{document_id}",
+            f"/v4/catalog/documents/{quote(document_id, safe='')}",
             params={
                 "tenant_id": tenant_id,
                 "workspace_id": workspace_id,

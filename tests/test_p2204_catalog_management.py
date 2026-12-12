@@ -171,6 +171,32 @@ async def test_dataset_rename_and_document_rename_with_conflict_and_purged_check
         assert purged_rename.status_code == 409
         assert "purged" in purged_rename.json()["detail"].lower()
 
+        # SDK path-segment encoding handles reserved URL characters like '#' in SourceIdentifiers.
+        await sdk.create_document(
+            tenant_id="model-tenant",
+            workspace_id="default",
+            dataset_id="main",
+            document_id="doc#section-1",
+            title="Initial Section Title",
+        )
+        hash_rename = await sdk.rename_document(
+            tenant_id="model-tenant",
+            workspace_id="default",
+            dataset_id="main",
+            document_id="doc#section-1",
+            title="Renamed Section Title",
+        )
+        assert hash_rename["document_id"] == "doc#section-1"
+        assert hash_rename["title"] == "Renamed Section Title"
+        hash_purge = await sdk.purge_document(
+            tenant_id="model-tenant",
+            workspace_id="default",
+            dataset_id="main",
+            document_id="doc#section-1",
+        )
+        assert hash_purge["document_id"] == "doc#section-1"
+        assert hash_purge["state"] == "PURGED"
+
 
 @pytest.mark.asyncio
 async def test_dataset_delete_recovers_after_midway_failure_and_isolates_sibling(
