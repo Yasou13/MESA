@@ -14,7 +14,6 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
 import httpx
 
@@ -383,7 +382,8 @@ def list_catalog_command(args: argparse.Namespace) -> None:
         return
     if args.group == "datasets":
         for dataset in response["datasets"]:
-            print(f"{dataset['dataset_id']}\t{dataset.get('dataset_name') or ''}")
+            name = dataset.get("name") or dataset.get("dataset_name") or ""
+            print(f"{dataset['dataset_id']}\t{name}")
     else:
         for document in response["documents"]:
             print(
@@ -455,10 +455,7 @@ def catalog_admin_command(args: argparse.Namespace) -> None:
         elif args.group == "delete-dataset":
             response = mesa.delete_dataset()
         elif args.group == "rename-document":
-            # This SDK route interpolates the document ID as a path segment.
-            response = mesa.rename_document(
-                quote(args.document_id, safe=""), args.title
-            )
+            response = mesa.rename_document(args.document_id, args.title)
         else:
             response = mesa.reclaim()
     finally:

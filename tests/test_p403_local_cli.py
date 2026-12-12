@@ -546,11 +546,7 @@ def test_cli_scoped_reads_download_and_catalog_commands(tmp_path, monkeypatch, c
         if path == "/v4/catalog/datasets":
             return httpx.Response(
                 200,
-                json={
-                    "datasets": [
-                        {"dataset_id": "selected", "dataset_name": "Contracts"}
-                    ]
-                },
+                json={"datasets": [{"dataset_id": "selected", "name": "Contracts"}]},
             )
         if path == "/v4/catalog/documents":
             return httpx.Response(200, json={"documents": [document]})
