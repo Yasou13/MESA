@@ -29,6 +29,10 @@ def upgrade() -> None:
         )
         """
     )
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dispatch_queue_tenant_claim "
+        "ON dispatch_queue(state, tenant_id)"
+    )
 
 
 def downgrade() -> None:

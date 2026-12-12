@@ -11562,57 +11562,119 @@ class MemoryDAO:
                         str(row[0]): int(row[1]) for row in await cursor.fetchall()
                     }
                 global_in_flight = sum(in_flight_by_tenant.values())
-                scan_limit = max(limit * 4, 200)
-                candidates: list[Any] = []
+                ids = []
                 # Reclaim expired IN_FLIGHT leases first (does not increase in_flight).
                 async with db.execute(
-                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
+                    "SELECT queue_record_id FROM dispatch_queue "
                     "WHERE state = 'IN_FLIGHT' AND lease_expires_at <= CURRENT_TIMESTAMP "
-                    "LIMIT ?",
+                    "ORDER BY rowid LIMIT ?",
                     (limit,),
                 ) as cursor:
-                    candidates.extend(await cursor.fetchall())
-                # Claim due retries next.
-                async with db.execute(
-                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
-                    "WHERE state = 'RETRY_PENDING' AND (lease_expires_at IS NULL "
-                    "OR lease_expires_at <= CURRENT_TIMESTAMP) "
-                    "LIMIT ?",
-                    (scan_limit,),
-                ) as cursor:
-                    candidates.extend(await cursor.fetchall())
-                # Use idx_dispatch_queue_claim (state, lease_expires_at, rowid) in O(scan_limit)
-                # without scanning/sorting a deep ENQUEUED backlog.
-                async with db.execute(
-                    "SELECT queue_record_id, tenant_id, state FROM dispatch_queue "
-                    "WHERE state = 'ENQUEUED' AND lease_expires_at IS NULL "
-                    "ORDER BY rowid LIMIT ?",
-                    (scan_limit,),
-                ) as cursor:
-                    candidates.extend(await cursor.fetchall())
-                ids = []
-                for row in candidates:
-                    if len(ids) >= limit:
-                        break
-                    qid = str(row[0])
-                    tid = str(row[1])
-                    state = str(row[2])
-                    if state == "IN_FLIGHT":
-                        ids.append(qid)
-                        continue
-                    if (
+                    ids.extend(str(row[0]) for row in await cursor.fetchall())
+
+                # Discover active tenants via O(log N) B-tree skip-seeks on
+                # idx_dispatch_queue_tenant_claim (state, tenant_id) so one tenant's
+                # multi-thousand-chunk burst cannot starve other tenants behind row 200,
+                # then interleave per-tenant FIFO queues round-robin.
+                max_distinct_tenants = 256
+                for state_name, due_clause in (
+                    (
+                        "RETRY_PENDING",
+                        "(lease_expires_at IS NULL OR lease_expires_at <= CURRENT_TIMESTAMP)",
+                    ),
+                    ("ENQUEUED", "lease_expires_at IS NULL"),
+                ):
+                    if len(ids) >= limit or (
                         global_ceiling is not None
                         and global_in_flight >= global_ceiling
                     ):
-                        continue
-                    if (
-                        tenant_ceiling is not None
-                        and in_flight_by_tenant.get(tid, 0) >= tenant_ceiling
-                    ):
-                        continue
-                    ids.append(qid)
-                    global_in_flight += 1
-                    in_flight_by_tenant[tid] = in_flight_by_tenant.get(tid, 0) + 1
+                        break
+                    eligible_tenants: list[str] = []
+                    last_tid: str | None = None
+                    while len(eligible_tenants) < max_distinct_tenants:
+                        if last_tid is None:
+                            seek_sql = (
+                                "SELECT tenant_id FROM dispatch_queue "
+                                "WHERE state = ? ORDER BY tenant_id ASC LIMIT 1"
+                            )
+                            seek_params: tuple[Any, ...] = (state_name,)
+                        else:
+                            seek_sql = (
+                                "SELECT tenant_id FROM dispatch_queue "
+                                "WHERE state = ? AND tenant_id > ? "
+                                "ORDER BY tenant_id ASC LIMIT 1"
+                            )
+                            seek_params = (state_name, last_tid)
+                        async with db.execute(seek_sql, seek_params) as cursor:
+                            t_row = await cursor.fetchone()
+                        if t_row is None or t_row[0] is None:
+                            break
+                        tid = str(t_row[0])
+                        last_tid = tid
+                        if (
+                            tenant_ceiling is None
+                            or in_flight_by_tenant.get(tid, 0) < tenant_ceiling
+                        ):
+                            eligible_tenants.append(tid)
+
+                    tenant_queues: list[tuple[int, str, list[str]]] = []
+                    remaining_slots = limit - len(ids)
+                    if global_ceiling is not None:
+                        remaining_slots = min(
+                            remaining_slots, max(0, global_ceiling - global_in_flight)
+                        )
+                    if remaining_slots <= 0:
+                        break
+                    for tid in eligible_tenants:
+                        per_tenant_need = remaining_slots
+                        if tenant_ceiling is not None:
+                            per_tenant_need = min(
+                                per_tenant_need,
+                                max(0, tenant_ceiling - in_flight_by_tenant.get(tid, 0)),
+                            )
+                        if per_tenant_need <= 0:
+                            continue
+                        async with db.execute(
+                            f"SELECT rowid, queue_record_id FROM dispatch_queue "
+                            f"WHERE state = ? AND tenant_id = ? AND {due_clause} "
+                            f"ORDER BY rowid ASC LIMIT ?",
+                            (state_name, tid, per_tenant_need),
+                        ) as cursor:
+                            t_rows = await cursor.fetchall()
+                        if t_rows:
+                            tenant_queues.append(
+                                (
+                                    int(t_rows[0][0]),
+                                    tid,
+                                    [str(r[1]) for r in t_rows],
+                                )
+                            )
+
+                    tenant_queues.sort(key=lambda item: item[0])
+                    max_depth = max((len(q[2]) for q in tenant_queues), default=0)
+                    stop_state = False
+                    for depth in range(max_depth):
+                        for _, tid, qids in tenant_queues:
+                            if len(ids) >= limit or (
+                                global_ceiling is not None
+                                and global_in_flight >= global_ceiling
+                            ):
+                                stop_state = True
+                                break
+                            if depth >= len(qids):
+                                continue
+                            if (
+                                tenant_ceiling is not None
+                                and in_flight_by_tenant.get(tid, 0) >= tenant_ceiling
+                            ):
+                                continue
+                            ids.append(qids[depth])
+                            global_in_flight += 1
+                            in_flight_by_tenant[tid] = (
+                                in_flight_by_tenant.get(tid, 0) + 1
+                            )
+                        if stop_state:
+                            break
             claimed: list[str] = []
             for queue_id in ids:
                 cursor = await db.execute(

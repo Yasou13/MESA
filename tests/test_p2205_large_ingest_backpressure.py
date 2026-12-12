@@ -77,12 +77,12 @@ async def test_headroom_claim_leaves_room_below_default_caps(tmp_path):
 
 @pytest.mark.asyncio
 async def test_headroom_claim_mixed_tenants_fair_and_bounded_globally(tmp_path):
-    """Mixed tenants share global headroom fairly without starving later tenants."""
+    """Mixed tenants share global headroom fairly even behind a >200-row burst."""
     dao, sql = await _make_dao(tmp_path)
     policy = QueueAdmissionPolicy()
     try:
-        # Tenant 0 submits a large burst first, followed by 5 other tenants.
-        for idx in range(30):
+        # Tenant 0 submits a deep 300-row burst (>200 rows) first, followed by 5 other tenants.
+        for idx in range(300):
             await dao.admit_raw_log(
                 "agent-0",
                 {"agent_id": "agent-0", "tenant_id": "tenant-0", "content": f"t0-{idx}"},
@@ -110,8 +110,9 @@ async def test_headroom_claim_mixed_tenants_fair_and_bounded_globally(tmp_path):
         assert len(claimed) == 31
         by_tenant = Counter(row["tenant_id"] for row in claimed)
         assert all(count <= 7 for count in by_tenant.values())
-        # Later tenants are not starved by tenant-0's 30-row burst.
-        assert len(by_tenant) >= 5
+        # Every active tenant gets fair round-robin progress despite tenant-0's 300-row head-of-line burst.
+        assert len(by_tenant) == 6
+        assert all(by_tenant[f"tenant-{t}"] >= 5 for t in range(6))
 
         # While 31 rows are IN_FLIGHT globally, every tenant still has admission headroom.
         admitted = await dao.admit_raw_log(
