@@ -222,7 +222,8 @@ async def _consume_combined_durable_work_once(
 ) -> dict[str, int]:
     """Consume bounded durable work in the single storage-owner runtime."""
     worker_id = "combined-runtime"
-    claimed = await dao.claim_dispatch_queue(worker_id=worker_id, limit=50)
+    dispatch_budget = 50
+    dispatches_processed = 0
 
     async def _handle_one_dispatch(dispatch: dict[str, Any]) -> None:
         log_id = int(dispatch["payload_reference"])
@@ -242,13 +243,44 @@ async def _consume_combined_durable_work_once(
             worker_id=worker_id,
             claim_token=str(dispatch["claim_token"]),
             outcome=status[:120],
-            side_effect_verified=status.split(":", 1)[0] in {"processed", "rejected"},
+            side_effect_verified=status.split(":", 1)[0]
+            in {"processed", "rejected", "PURGED"},
         )
 
-    if claimed:
-        await asyncio.gather(
-            *(_handle_one_dispatch(d) for d in claimed), return_exceptions=True
+    if isinstance(dao, MemoryDAO):
+        policy = config.queue_admission_policy
+        min_full_wave = max(
+            1,
+            min(
+                policy.queue_max_in_flight_records - 1,
+                policy.queue_max_in_flight_records_per_tenant - 1,
+            ),
         )
+        while dispatches_processed < dispatch_budget:
+            remaining = dispatch_budget - dispatches_processed
+            claimed = await dao.claim_dispatch_queue(
+                worker_id=worker_id,
+                limit=remaining,
+                max_global_in_flight=policy.queue_max_in_flight_records,
+                max_per_tenant_in_flight=policy.queue_max_in_flight_records_per_tenant,
+            )
+            if not claimed:
+                break
+            await asyncio.gather(
+                *(_handle_one_dispatch(d) for d in claimed), return_exceptions=True
+            )
+            dispatches_processed += len(claimed)
+            if len(claimed) < min(remaining, min_full_wave):
+                break
+    else:
+        claimed = await dao.claim_dispatch_queue(
+            worker_id=worker_id, limit=dispatch_budget
+        )
+        if claimed:
+            await asyncio.gather(
+                *(_handle_one_dispatch(d) for d in claimed), return_exceptions=True
+            )
+            dispatches_processed = len(claimed)
 
     finalizations = await dao.list_pending_session_finalizations(limit=10)
     for finalization in finalizations:
@@ -268,7 +300,7 @@ async def _consume_combined_durable_work_once(
             dao, worker_id=worker_id, limit=100
         )
     return {
-        "dispatches": len(claimed),
+        "dispatches": dispatches_processed,
         "finalizations": len(finalizations),
         "projections": projections["completed"],
         "cleanup": cleanup["completed"],
@@ -283,17 +315,19 @@ async def _run_combined_durable_consumer(
 ) -> None:
     """Poll the durable journal without introducing a second storage writer."""
     while True:
+        work_done = False
         try:
-            await _consume_combined_durable_work_once(
+            counts = await _consume_combined_durable_work_once(
                 dao,
                 fact_extraction_service=fact_extraction_service,
                 model_processing_enabled=model_processing_enabled,
             )
+            work_done = any(counts.values())
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.exception("Combined durable consumer iteration failed: %s", exc)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0 if work_done else 0.05)
 
 
 @asynccontextmanager
@@ -359,6 +393,7 @@ async def _runtime_lifespan(app: FastAPI, runtime: RuntimeProfileConfig):
     if runtime.profile is RuntimeProfile.COMBINED:
         await state.dao.recover_processing_raw_logs()
         await state.dao.recover_in_flight_projection_and_dispatch()
+        await state.dao.reconcile_orphan_originals()
         if runtime.embedding_enabled:
             await state.dao.requeue_skipped_vector_projections()
 

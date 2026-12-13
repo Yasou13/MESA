@@ -9,6 +9,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Stdio MCP reads:** Added the four-tool `lite` profile, opt-in compact read
+  results and support for up to four queries in one recall call.
+- **Gateway erasure:** Gateway-originated purges clear affected operation
+  payloads, responses and caller keys from the gateway ledger.
+- **Local CLI reads and administration:** Added dataset and document listings,
+  revision text and original-file downloads, a dataset selector, and catalog
+  rename, delete and reclaim commands.
+- **Ask citations:** Answers use inline source numbers and verify direct
+  quotations against the cited revision span. Citation diagnostics are
+  available through the API, MCP and CLI.
+
+- **Catalog management (D131):** Added `PATCH /v4/catalog/datasets/{dataset_id}`
+  (display-name rename, `OWNER`), `PATCH /v4/documents/{document_id}` (title
+  rename, `WRITER`), and `DELETE /v4/catalog/datasets/{dataset_id}` (`OWNER` or
+  `PURGE`, durable `DELETING` fence followed by retryable per-document purge,
+  dataset FTS/session/binding/RBAC cleanup, and removal from listings), plus
+  matching sync/async SDK and `Mesa` helpers (`rename_dataset`, `delete_dataset`,
+  `rename_document`).
+- **Physical reclaim (D130 b):** `POST /v4/admin/reclaim` (`OWNER` / control
+  `ADMIN`) and SDK `reclaim()` (`MesaV4Client`, `AsyncMesaV4Client`, `Mesa`)
+  compact LanceDB tables and remove old versions under exclusive ownership,
+  checkpoint(`TRUNCATE`) the SQLite WAL while explicitly reporting `busy`
+  readers, remove superseded rebuild generations, MESA rebuild backups and
+  leftover `kuzu_db` files, and verify by ID that no purged row or vector
+  remains readable in any remaining version.
+
+### Changed
+
+- **Logical erasure (KVKK / D130):** `DELETE /v4/catalog/documents/{id}` now
+  erases all document-derived fields from live stores (text, titles, paths/URIs,
+  content/manifest hashes, validity dates, offsets/sizes, error fields, caller
+  idempotency keys, and unshared entity names/aliases/assertions/vectors), keeps
+  only an allowlisted tombstone (random internal ID, state, timestamps, acting
+  principal), fences every write path against a purged parent (including
+  source-chunk admission and `external_ref` backfill), rekeys upgraded verbatim
+  physical IDs, makes original-blob unlink durable and retryable with dedup-race
+  protection and startup orphan reconciliation, and reports unattributable
+  legacy rows instead of guessing.
+
+### Fixed
+
+- **Large-ingest backpressure self-blocking (D133):** The combined runtime
+  worker now claims durable dispatches in headroom-safe waves below the
+  configured global and per-tenant in-flight caps (`claim_dispatch_queue` uses
+  `idx_dispatch_queue_claim` in bounded index order and keeps newly claimed
+  rows below `queue_max_in_flight_records` /
+  `queue_max_in_flight_records_per_tenant`), eliminating self-inflicted
+  `QueueOverCapacityError` stalls during large multi-document ingests while
+  keeping configured capacity limits and explicit-limit / mixed-tenant
+  `503 queue_over_capacity` backpressure unchanged.
+- `GET /v4/catalog/documents` now returns an empty list (`200 {"documents": []}`)
+  instead of `500` when a caller has `READER` permission on a dataset that has
+  not been provisioned yet; unauthorized callers still receive `403`.
+- Local embedding initialization now normalizes empty `model_revision` strings
+  in the direct constructor, classifies load failures (`dependency_missing`,
+  `cached_revision_missing`, `other`), emits one bounded diagnostic without
+  paths or secrets, and chains the original failure internally on unavailable
+  errors.
+- Updated `AsyncEngine`'s docstring in `mesa_storage/sqlite_engine.py` to match
+  the configured 15-second `busy_timeout`.
+
 ## [0.11.0] - 2026-12-01
 
 [Release notes](docs/release-notes-0.11.0.md)

@@ -206,11 +206,15 @@ async def test_expand_neighbors_on_ask_and_context_keeps_original_span(
     def handler(
         _path: str, _headers: dict[str, str], body: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
-        seen_prompts.append(body["messages"][-1]["content"])
+        prompt = body["messages"][-1]["content"]
+        seen_prompts.append(prompt)
+        answer = 'The anchor says "middle passage." [1]'
+        if "CHUNK_ZERO_BEFORE" in prompt:
+            answer += " The neighbor says “CHUNK_ZERO_BEFORE.” [1]"
         return 200, chat_completion_payload(
             json.dumps(
                 {
-                    "answer": "Expanded context observed.",
+                    "answer": answer,
                     "citations": [1],
                     "not_found": False,
                 }
@@ -223,20 +227,33 @@ async def test_expand_neighbors_on_ask_and_context_keeps_original_span(
         ) as rt:
             client = rt["client"]
             session_id = await _start_session(client, rt["owner_headers"])
+            chunks = [
+                ("nb-c0", "CHUNK_ZERO_BEFORE. ", None),
+                ("nb-c1", "UNIQUE_ANCHOR_NEEDLE middle passage. ", None),
+                ("nb-c2", "CHUNK_TWO_AFTER. ", None),
+                ("nb-c3", "CHUNK_THREE_FAR_AWAY.", None),
+            ]
             await _insert_chunks(
                 client,
                 rt["owner_headers"],
                 session_id,
                 document_id="doc-nb",
                 revision_id="rev-nb-1",
-                chunks=[
-                    ("nb-c0", "CHUNK_ZERO_BEFORE. ", None),
-                    ("nb-c1", "UNIQUE_ANCHOR_NEEDLE middle passage. ", None),
-                    ("nb-c2", "CHUNK_TWO_AFTER. ", None),
-                    ("nb-c3", "CHUNK_THREE_FAR_AWAY.", None),
-                ],
+                chunks=chunks,
             )
             await _drain_all_work(rt["dao"])
+            # Low-level inserts default each chunk to a zero-based span.
+            # Supply the revision offsets that whole-document ingestion records.
+            async with rt["dao"]._sql.transaction() as db:
+                start = 0
+                for ordinal, (_, text, _) in enumerate(chunks):
+                    end = start + len(text)
+                    await db.execute(
+                        "UPDATE source_chunks SET char_start = ?, char_end = ? WHERE ordinal = ?",
+                        (start, end, ordinal),
+                    )
+                    start = end
+                await db.commit()
 
             # 1. ask with expand="none" (default)
             r_none = await client.post(
@@ -256,6 +273,8 @@ async def test_expand_neighbors_on_ask_and_context_keeps_original_span(
             assert "CHUNK_TWO_AFTER" not in prompt_none
             orig_cit = r_none.json()["citations"][0]
             assert orig_cit["chunk_id"] == "nb-c1"
+            assert orig_cit["span"]["start"] == len(chunks[0][1])
+            assert r_none.json()["citation_issues"] == []
 
             # 2. ask with expand="neighbors" -> adds c0 and c2, excludes c3, keeps c1 span
             r_nb = await client.post(
@@ -278,6 +297,13 @@ async def test_expand_neighbors_on_ask_and_context_keeps_original_span(
             nb_cit = r_nb.json()["citations"][0]
             assert nb_cit["chunk_id"] == "nb-c1"
             assert nb_cit["span"] == orig_cit["span"]
+            assert (
+                r_nb.json()["answer"]
+                == 'The anchor says "middle passage." [1] The neighbor says CHUNK_ZERO_BEFORE.'
+            )
+            assert r_nb.json()["citation_issues"] == [
+                {"code": "quote_not_in_passage", "source_number": 1}
+            ]
 
             # 3. Context route with expand="neighbors" vs default "none" (fresh read session)
             read_session_id = await _start_session(client, rt["owner_headers"])

@@ -510,3 +510,148 @@ def test_cli_delete_requires_exactly_one_of_id_or_source(capsys):
     assert "Exactly one" in err
 
 
+def test_cli_scoped_reads_download_and_catalog_commands(tmp_path, monkeypatch, capsys):
+    import httpx
+
+    home = tmp_path / "mesa"
+    home.mkdir()
+    (home / "credentials.json").write_text(
+        json.dumps(
+            {
+                "base_url": "http://mesa.test",
+                "api_key": "scope-test-key",
+                "tenant_id": "tenant",
+                "workspace_id": "workspace",
+                "dataset_id": "saved",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MESA_HOME", str(home))
+    for name in ("MESA_BASE_URL", "MESA_API_KEY", "MESA_DATASET_ID"):
+        monkeypatch.delenv(name, raising=False)
+    calls = []
+    original = b"%PDF-1.7\x00\xff\x80\r\n"
+    locations = [{"start": 1, "end": 4, "page": 3}]
+    document = {"document_id": "doc#part", "title": "Sözleşme", "status": "ACTIVE"}
+
+    def respond(request):
+        assert request.url.host == "mesa.test"
+        assert request.headers["X-API-Key"] == "scope-test-key"
+        path = request.url.path
+        arguments = (
+            json.loads(request.content) if request.content else dict(request.url.params)
+        )
+        calls.append((request.method, path, arguments))
+        if path == "/v4/catalog/datasets":
+            return httpx.Response(
+                200,
+                json={"datasets": [{"dataset_id": "selected", "name": "Contracts"}]},
+            )
+        if path == "/v4/catalog/documents":
+            return httpx.Response(200, json={"documents": [document]})
+        if path.endswith("/text"):
+            return httpx.Response(200, json={"text": "abc", "locations": locations})
+        if path.endswith("/original"):
+            return httpx.Response(
+                200, content=original, headers={"Content-Type": "application/pdf"}
+            )
+        if path == "/v4/memory/search":
+            return httpx.Response(200, json={"results": []})
+        if path == "/v4/ask":
+            return httpx.Response(200, json={"answer": "", "not_found": True})
+        if path == "/v4/admin/reclaim":
+            return httpx.Response(200, json={"wal_checkpoint": {"busy": 1}})
+        assert path in {"/v4/documents/doc#part", "/v4/catalog/datasets/selected"}
+        return httpx.Response(200, json={"status": "ok"})
+
+    class ScopedHttpClient(httpx.Client):
+        def __init__(self, **kwargs):
+            super().__init__(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", ScopedHttpClient)
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["mesa", *argv])
+        cli.main()
+        return capsys.readouterr().out
+
+    assert "selected\tContracts" in run("datasets")
+    assert json.loads(run("documents", "--json"))["documents"] == [document]
+    monkeypatch.setenv("MESA_DATASET_ID", "env-dataset")
+    assert "doc#part\tACTIVE\tSözleşme" in run("documents")
+    assert "span 1..4, page 3" in run(
+        "read", "doc#part", "--dataset", "selected", "--start", "1", "--end", "4"
+    )
+    assert (
+        json.loads(run("read", "doc#part", "--dataset", "selected", "--json"))[
+            "locations"
+        ]
+        == locations
+    )
+    destination = tmp_path / "original.pdf"
+    assert "Saved" in run(
+        "original",
+        "doc#part",
+        "--dataset",
+        "selected",
+        "--revision-id",
+        "r1",
+        "-o",
+        str(destination),
+    )
+    assert destination.read_bytes() == original
+    day = "2026-01-01T00:00:00Z"
+    end = "2026-02-01T00:00:00Z"
+    run(
+        "search",
+        "renewal",
+        "--dataset",
+        "selected",
+        "--document-id",
+        "doc#part",
+        "--valid-at",
+        day,
+    )
+    run(
+        "ask",
+        "renewal?",
+        "--dataset",
+        "selected",
+        "--document-id",
+        "doc#part",
+        "--valid-from",
+        day,
+        "--valid-to",
+        end,
+    )
+    run("rename-document", "doc#part", "New title", "--dataset", "selected")
+    run("rename-dataset", "New name", "--dataset", "selected")
+    run("delete-dataset", "--dataset", "selected")
+    assert json.loads(run("reclaim"))["wal_checkpoint"]["busy"] == 1
+
+    scope = {"tenant_id": "tenant", "workspace_id": "workspace"}
+    assert calls[0] == ("GET", "/v4/catalog/datasets", scope)
+    assert calls[1][2] == {**scope, "dataset_id": "saved"}
+    assert calls[2][2] == {**scope, "dataset_id": "env-dataset"}
+    selected = {**scope, "dataset_id": "selected"}
+    assert calls[3] == (
+        "GET",
+        "/v4/documents/doc#part/text",
+        {**selected, "start": "1", "end": "4"},
+    )
+    assert calls[5] == (
+        "GET",
+        "/v4/documents/doc#part/original",
+        {**selected, "revision_id": "r1"},
+    )
+    search, ask = (request[2] for request in calls[6:8])
+    assert search["valid_at"] == day and search["dataset_ids"] == ["selected"]
+    assert ask["valid_from"] == day and ask["valid_to"] == end
+    assert ask["dataset_ids"] == ["selected"] and ask["document_ids"] == ["doc#part"]
+    assert calls[8:12] == [
+        ("PATCH", "/v4/documents/doc#part", {**selected, "title": "New title"}),
+        ("PATCH", "/v4/catalog/datasets/selected", {**scope, "name": "New name"}),
+        ("DELETE", "/v4/catalog/datasets/selected", scope),
+        ("POST", "/v4/admin/reclaim", {"tenant_id": "tenant"}),
+    ]

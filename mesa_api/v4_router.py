@@ -174,6 +174,12 @@ class V4OperationProgress(BaseModel):
     total: int = Field(ge=0)
 
 
+class V4ReclaimRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier | None = None
+
+
 class V4OperationResponse(BaseModel):
     """Content-free control-plane view of one durable operation."""
 
@@ -191,6 +197,23 @@ class V4OperationResponse(BaseModel):
     created_at: str
     updated_at: str
     completed_at: str | None = None
+
+
+class V4DatasetRenameRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier
+    workspace_id: PublicIdentifier
+    name: str = Field(min_length=1, max_length=256)
+
+
+class V4DocumentRenameRequest(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+    tenant_id: PublicIdentifier
+    workspace_id: PublicIdentifier
+    dataset_id: PublicIdentifier
+    title: str = Field(min_length=1, max_length=512)
 
 
 class V4DatasetRequest(BaseModel):
@@ -698,6 +721,13 @@ class V4AskUsage(BaseModel):
     total_tokens: int = Field(default=0, ge=0)
 
 
+class V4AskCitationIssue(BaseModel):
+    """An inline reference or direct quote that needed correction."""
+
+    code: str
+    source_number: int | None
+
+
 class V4AskResponse(BaseModel):
     """Grounded answer with verified citations or explicit not_found (D103)."""
 
@@ -705,6 +735,7 @@ class V4AskResponse(BaseModel):
 
     answer: str
     citations: list[V4AskCitation]
+    citation_issues: list[V4AskCitationIssue] = Field(default_factory=list)
     not_found: bool
     not_found_reason: str | None = None
     usage: V4AskUsage
@@ -807,6 +838,38 @@ def _active_principal(request: Request):
         raise HTTPException(
             status_code=401, detail="Active authenticated principal required"
         )
+    return principal
+
+
+async def _require_reclaim_owner(
+    request: Request,
+    dao: MemoryDAO,
+    access_control: AccessControl,
+    *,
+    tenant_id: str | None = None,
+):
+    principal = _active_principal(request)
+    principal_id = str(principal.principal_id)
+    if await access_control.check_control_role(principal_id, "ADMIN"):
+        return principal
+    tenant_ids = await dao.list_v4_tenant_ids()
+    required_tenants: list[str] = list(tenant_ids)
+    if tenant_id is not None and tenant_id not in required_tenants:
+        required_tenants.append(tenant_id)
+    if not required_tenants:
+        required_tenants = ["local"]
+    for tid in required_tenants:
+        if not await access_control.check_scope_role(
+            principal_id,
+            tenant_id=tid,
+            workspace_id="",
+            dataset_id="",
+            required_role="OWNER",
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="OWNER role required for physical reclaim",
+            )
     return principal
 
 
@@ -1144,6 +1207,37 @@ async def execute_v4_ask(
             level="READ",
         )
     )
+
+    async def read_passage(citation: dict[str, Any], item: dict[str, Any]) -> str:
+        provenance = item.get("provenance")
+        first = provenance[0] if isinstance(provenance, list) and provenance else {}
+        dataset_id = item.get("dataset_id") or (
+            first.get("dataset_id") if isinstance(first, dict) else None
+        )
+        if dataset_id is None and len(datasets) == 1:
+            dataset_id = datasets[0]
+        span = citation["span"]
+        if (
+            dataset_id not in datasets
+            or not citation["document_id"]
+            or not citation["revision_id"]
+            or not span
+            or not 0 <= span["start"] < span["end"]
+        ):
+            return ""
+        try:
+            passage = await dao.get_v4_document_text(
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                document_id=citation["document_id"],
+                revision_id=citation["revision_id"],
+                start=span["start"],
+                end=span["end"],
+            )
+        except (CatalogIdentityNotFoundError, ValueError):
+            return ""
+        return str(passage["text"])
+
     try:
         adapter = AdapterFactory.get_adapter()
     except LLMNotConfiguredError as exc:
@@ -1246,6 +1340,7 @@ async def execute_v4_ask(
                 question=payload.question,
                 results=results,
                 adapter=adapter,
+                read_passage=read_passage,
                 degraded_sources=degraded,
                 expanded_texts=expanded_texts,
                 max_tokens=effective_max_tokens,
@@ -1445,6 +1540,117 @@ def create_v4_router(
             visible.append(dataset)
         return {"datasets": visible}
 
+    @router.patch("/catalog/datasets/{dataset_id}")
+    async def rename_dataset(
+        dataset_id: PublicIdentifier,
+        request: Request,
+        payload: V4DatasetRenameRequest,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=payload.tenant_id,
+            workspace_id=payload.workspace_id,
+            dataset_ids=[dataset_id],
+            required_role="OWNER",
+        )
+        await _require_mutation_admission(dao)
+        try:
+            return await dao.rename_v4_dataset(
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                dataset_id=dataset_id,
+                name=payload.name,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.delete("/catalog/datasets/{dataset_id}", status_code=202)
+    async def delete_dataset(
+        dataset_id: PublicIdentifier,
+        tenant_id: PublicIdentifier,
+        workspace_id: PublicIdentifier,
+        request: Request,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        principal = _active_principal(request)
+        is_owner = await access_control.check_scope_role(
+            str(principal.principal_id),
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            dataset_id=dataset_id,
+            required_role="OWNER",
+        )
+        has_purge = await access_control.check_dataset_permission(
+            str(principal.principal_id),
+            tenant_id=tenant_id,
+            dataset_id=dataset_id,
+            permission="PURGE",
+        )
+        if not (is_owner or has_purge):
+            raise HTTPException(
+                status_code=403,
+                detail="OWNER role or PURGE permission required",
+            )
+        await _require_mutation_admission(dao)
+        try:
+            result = await dao.delete_v4_dataset(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_id=dataset_id,
+                acting_principal_id=str(principal.principal_id),
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PurgeRetryPendingError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="dataset_delete_pending",
+                headers={"Retry-After": "5"},
+            ) from exc
+        if result.get("state") == "DELETED":
+            result["grants_revoked"] = await access_control.purge_dataset_grants(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                dataset_id=dataset_id,
+            )
+        return result
+
+    @router.patch("/documents/{document_id}")
+    async def rename_document(
+        document_id: SourceIdentifier,
+        request: Request,
+        payload: V4DocumentRenameRequest,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_dataset_roles(
+            request,
+            access_control,
+            tenant_id=payload.tenant_id,
+            workspace_id=payload.workspace_id,
+            dataset_ids=[payload.dataset_id],
+            required_role="WRITER",
+        )
+        await _require_mutation_admission(dao)
+        try:
+            return await dao.rename_v4_document(
+                tenant_id=payload.tenant_id,
+                workspace_id=payload.workspace_id,
+                dataset_id=payload.dataset_id,
+                document_id=document_id,
+                title=payload.title,
+            )
+        except CatalogIdentityNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.post("/catalog/documents", status_code=201)
     async def create_document(
         request: Request,
@@ -1489,11 +1695,13 @@ def create_v4_router(
             dataset_ids=[dataset_id],
             required_role="READER",
         )
-        return {
-            "documents": await dao.list_v4_documents(
+        try:
+            documents = await dao.list_v4_documents(
                 tenant_id=tenant_id, dataset_id=dataset_id
             )
-        }
+        except CatalogIdentityNotFoundError:
+            return {"documents": []}
+        return {"documents": documents}
 
     @router.post("/catalog/revisions", status_code=201)
     async def create_revision(
@@ -1589,7 +1797,16 @@ def create_v4_router(
             msg = str(exc)
             if any(
                 term in msg
-                for term in ("collides", "finalized", "immutable", "superseded", "belong")
+                for term in (
+                    "collides",
+                    "finalized",
+                    "immutable",
+                    "superseded",
+                    "belong",
+                    "purged",
+                    "deleting",
+                    "deleted",
+                )
             ):
                 raise HTTPException(status_code=409, detail=msg) from exc
             raise HTTPException(status_code=422, detail=msg) from exc
@@ -1626,6 +1843,7 @@ def create_v4_router(
                 tenant_id=tenant_id,
                 dataset_id=dataset_id,
                 document_id=document_id,
+                acting_principal_id=str(principal.principal_id),
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1754,6 +1972,21 @@ def create_v4_router(
                 status_code=409, detail="A projection rebuild is already active"
             ) from exc
         return _public_operation(operation)
+
+    @router.post("/admin/reclaim", status_code=200)
+    async def reclaim_storage(
+        request: Request,
+        payload: V4ReclaimRequest | None = None,
+        dao: MemoryDAO = Depends(get_dao),
+        access_control: AccessControl = Depends(get_access_control),
+    ) -> dict:
+        await _require_reclaim_owner(
+            request,
+            dao,
+            access_control,
+            tenant_id=payload.tenant_id if payload is not None else None,
+        )
+        return await dao.reclaim_storage()
 
     @router.post(
         "/operations/rebuild",
@@ -2287,21 +2520,47 @@ def create_v4_router(
                         orig_stream, orig_filename, orig_content_type, orig_max_bytes = (
                             original_upload
                         )
-                        try:
-                            stored_original = await asyncio.to_thread(
-                                store_original_stream,
-                                dao.storage_root,
-                                orig_stream,
-                                max_bytes=orig_max_bytes,
-                            )
-                        except OriginalTooLargeError as exc:
-                            raise HTTPException(
-                                413,
-                                f"file exceeds original size limit ({config.original_max_mb} MB)",
-                            ) from exc
-                    try:
+                        async with dao.original_blob_lock:
+                            try:
+                                stored_original = await asyncio.to_thread(
+                                    store_original_stream,
+                                    dao.storage_root,
+                                    orig_stream,
+                                    max_bytes=orig_max_bytes,
+                                )
+                            except OriginalTooLargeError as exc:
+                                raise HTTPException(
+                                    413,
+                                    f"file exceeds original size limit ({config.original_max_mb} MB)",
+                                ) from exc
+                            try:
+                                revision = await dao.create_v4_revision(
+                                    **scope,
+                                    document_id=payload.document_id,
+                                    revision_id=revision_id,
+                                    revision_number=max(
+                                        (r["revision_number"] for r in revisions), default=0
+                                    )
+                                    + 1,
+                                    content_hash=content_hash,
+                                    supersedes_revision_id=supersedes_id,
+                                    chunking_plan=configured_plan,
+                                    source_locations=source_locations,
+                                    original_sha256=stored_original.sha256,
+                                    original_filename=orig_filename,
+                                    original_content_type=orig_content_type,
+                                    original_size_bytes=stored_original.size_bytes,
+                                )
+                            except Exception:
+                                if not stored_original.deduplicated:
+                                    delete_original(
+                                        dao.storage_root, stored_original.sha256
+                                    )
+                                raise
+                    else:
                         revision = await dao.create_v4_revision(
-                            **scope,
+                            tenant_id=tenant_id,
+                            dataset_id=payload.dataset_id,
                             document_id=payload.document_id,
                             revision_id=revision_id,
                             revision_number=max(
@@ -2312,21 +2571,7 @@ def create_v4_router(
                             supersedes_revision_id=supersedes_id,
                             chunking_plan=configured_plan,
                             source_locations=source_locations,
-                            original_sha256=(
-                                stored_original.sha256 if stored_original else None
-                            ),
-                            original_filename=orig_filename if stored_original else None,
-                            original_content_type=(
-                                orig_content_type if stored_original else None
-                            ),
-                            original_size_bytes=(
-                                stored_original.size_bytes if stored_original else None
-                            ),
                         )
-                    except Exception:
-                        if stored_original is not None and not stored_original.deduplicated:
-                            delete_original(dao.storage_root, stored_original.sha256)
-                        raise
                 elif revision["status"] == "PENDING":
                     existing_pending_vf = str(revision.get("valid_from") or "")
                     if existing_pending_vf and existing_pending_vf != new_valid_from:

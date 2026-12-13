@@ -257,3 +257,51 @@ def test_confirmed_rebuild_uses_verified_target_and_saves_only_on_success(tmp_pa
         assert env_file.read_bytes() == original
         _run(monkeypatch, tmp_path, *flags)
     assert dotenv_values(env_file)["MESA_EMBEDDING_MODEL"] == "openai_compatible:embed-v2"
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (ImportError("private dependency details"), "install mesa-memory[ml]"),
+        (
+            RuntimeError("private init details"),
+            "Could not complete local embedding verification",
+        ),
+        (OSError("private cached snapshot details"), None),
+    ],
+)
+def test_local_verification_downloads_only_for_cache_miss(
+    monkeypatch, failure, expected
+):
+    from mesa_memory.embedding import service
+
+    attempts = iter([failure, None])
+    downloads = []
+
+    def probe(**_kwargs):
+        error = next(attempts)
+        if error:
+            raise error
+        return SimpleNamespace(
+            identity=lambda: SimpleNamespace(as_dict=lambda: {"dimension": 3})
+        )
+
+    monkeypatch.setattr(service, "get_embedding_service", probe)
+    monkeypatch.setattr(
+        setup_cli,
+        "_download_local_embedding_model",
+        lambda model, **_: downloads.append(model),
+    )
+    settings = {
+        "MESA_EMBEDDING_ENABLED": "true",
+        "MESA_EMBEDDING_MODEL": "local:demo/model",
+        "MESA_LLM_MODEL": "",
+    }
+    if expected:
+        with pytest.raises(setup_cli.SetupError) as error:
+            setup_cli._verify_models({}, settings)
+        assert expected in str(error.value) and "private" not in str(error.value)
+        assert downloads == []
+    else:
+        assert setup_cli._verify_models({}, settings) == {"dimension": 3}
+        assert downloads == ["demo/model"]

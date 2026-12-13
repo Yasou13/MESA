@@ -228,10 +228,16 @@ async def test_successful_exact_scope_purge_erases_text_and_removes_derived_arti
 
         async with sql.connection() as db:
             async with db.execute(
+                "SELECT COUNT(*) FROM v4_catalog_identities "
+                "WHERE kind = 'document' AND external_id = 'doc-a1'"
+            ) as cursor:
+                # D130(a): caller external_id is replaced with a keyed tombstone fence.
+                assert (await cursor.fetchone())[0] == 0
+            async with db.execute(
                 "SELECT sc.content_payload FROM source_chunks sc "
                 "JOIN document_revisions dr ON dr.revision_id = sc.revision_id "
-                "JOIN v4_catalog_identities c ON c.physical_id = dr.document_id "
-                "WHERE c.kind = 'document' AND c.external_id = 'doc-a1'"
+                "WHERE dr.document_id = ?",
+                (result["tombstone_id"],),
             ) as cursor:
                 assert (await cursor.fetchone())[0] == ""
             async with db.execute(

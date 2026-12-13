@@ -115,10 +115,14 @@ async def test_purge_before_projection_prevents_resurrection(tmp_path):
             artifact_id="ent_purged_1",
         )
 
-    # 6. Verify document is PURGED and mutation is fenced in terminal state
+    # 6. Verify document is PURGED (with rekeyed random tombstone ID) and mutation is fenced
     async with engine.transaction() as db:
+        purged_p_doc = await dao._catalog.resolve_id_in_tx(
+            db, tenant_id=tenant_id, kind="document", external_id=document_id
+        )
+        assert purged_p_doc != p_doc
         async with db.execute(
-            "SELECT status FROM documents WHERE document_id = ?", (p_doc,)
+            "SELECT status FROM documents WHERE document_id = ?", (purged_p_doc,)
         ) as cursor:
             row = await cursor.fetchone()
             assert row["status"] == "PURGED"
@@ -190,10 +194,14 @@ async def test_document_purge_reports_cleanup_pending_instead_of_false_success(
             tenant_id="tenant", dataset_id="dataset", document_id="document"
         )
     async with engine.connection() as db:
+        purged_p_doc = await dao._catalog.resolve_id_in_tx(
+            db, tenant_id="tenant", kind="document", external_id="document"
+        )
+        assert purged_p_doc != p_doc
         document = await (
             await db.execute(
                 "SELECT status FROM documents WHERE document_id = ?",
-                (p_doc,),
+                (purged_p_doc,),
             )
         ).fetchone()
     assert document[0] == "PURGED"

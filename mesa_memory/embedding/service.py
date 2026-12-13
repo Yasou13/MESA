@@ -16,6 +16,7 @@ import logging
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 from mesa_memory.adapter.endpoints import is_local_endpoint
 from mesa_memory.config import (
@@ -28,6 +29,95 @@ from mesa_memory.config import (
 )
 
 logger = logging.getLogger("MESA_EmbeddingService")
+
+
+EmbeddingLoadFailureReason = Literal[
+    "dependency_missing",
+    "cached_revision_missing",
+    "other",
+]
+
+EMBEDDING_FAILURE_DEPENDENCY_MISSING: Literal["dependency_missing"] = (
+    "dependency_missing"
+)
+EMBEDDING_FAILURE_CACHED_REVISION_MISSING: Literal["cached_revision_missing"] = (
+    "cached_revision_missing"
+)
+EMBEDDING_FAILURE_LOAD_FAILED: Literal["other"] = "other"
+
+_CACHE_MISS_EXCEPTION_NAMES = frozenset(
+    {
+        "LocalEntryNotFoundError",
+        "RevisionNotFoundError",
+        "EntryNotFoundError",
+    }
+)
+_CACHE_MISS_PHRASES = (
+    "local_files_only",
+    "cached snapshot",
+    "cached files",
+    "not cached",
+    "not found in cache",
+    "no cached",
+    "cannot find an appropriate cached",
+    "offline mode",
+)
+
+
+def classify_local_embedding_load_error(
+    exc: BaseException,
+) -> EmbeddingLoadFailureReason:
+    """Classify a local embedding load failure into a bounded safe category."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    hops = 0
+    while current is not None and id(current) not in seen and hops < 8:
+        seen.add(id(current))
+        hops += 1
+        if isinstance(current, ImportError):
+            return EMBEDDING_FAILURE_DEPENDENCY_MISSING
+        if type(current).__name__ in _CACHE_MISS_EXCEPTION_NAMES or isinstance(
+            current, FileNotFoundError
+        ):
+            return EMBEDDING_FAILURE_CACHED_REVISION_MISSING
+        if isinstance(current, OSError):
+            lowered = str(current).lower()
+            if any(phrase in lowered for phrase in _CACHE_MISS_PHRASES):
+                return EMBEDDING_FAILURE_CACHED_REVISION_MISSING
+        current = current.__cause__ or current.__context__
+    return EMBEDDING_FAILURE_LOAD_FAILED
+
+
+def _safe_model_label(model: str) -> str:
+    """Return a log/error-safe model label without exposing local filesystem paths."""
+    cleaned = model.strip()
+    is_drive_path = (
+        len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"
+    )
+    if (
+        not cleaned
+        or cleaned.startswith(("/", "\\", "~", "."))
+        or "\\" in cleaned
+        or is_drive_path
+        or cleaned.count("/") > 1
+    ):
+        return "<local-path>"
+    return cleaned
+
+
+def _safe_probe_url(url: str) -> str:
+    """Strip credentials and query strings from a probe URL before reporting."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +133,15 @@ class EmbeddingGenerationError(EmbeddingError):
 
 class EmbeddingUnavailableError(EmbeddingError):
     """The requested embedding provider or model is unavailable (fail-closed)."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: EmbeddingLoadFailureReason | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class ExternalProviderForbiddenError(EmbeddingError):
@@ -73,9 +172,15 @@ class EmbeddingIdentity:
     embedding_space_id: str = field(init=False)
 
     def __post_init__(self) -> None:
+        normalized_revision = (
+            self.model_revision.strip()
+            if isinstance(self.model_revision, str)
+            else None
+        ) or None
+        object.__setattr__(self, "model_revision", normalized_revision)
         space_id = (
             f"{self.provider.strip()}:{self.model.strip()}:"
-            f"{(self.model_revision or self.version).strip()}:{self.dimension}:"
+            f"{(normalized_revision or self.version).strip()}:{self.dimension}:"
             f"norm={str(self.normalized).lower()}"
         )
         object.__setattr__(self, "embedding_space_id", space_id)
@@ -141,7 +246,9 @@ class EmbeddingService:
                 dimension=getattr(config, "embedding_dimension", 1024),
                 version=getattr(config, "embedding_version", "v1"),
                 normalized=getattr(config, "embedding_normalized", True),
-                model_revision=getattr(config, "embedding_model_revision", None),
+                model_revision=(
+                    getattr(config, "embedding_model_revision", None) or None
+                ),
             )
 
         self._external_enabled = (
@@ -158,6 +265,9 @@ class EmbeddingService:
         self._local_model: Any = None
         self._is_mock = False
         self._operational = False
+        self._load_error: Exception | None = None
+        self._load_failure_reason: EmbeddingLoadFailureReason | None = None
+        self._missing_st_error: ImportError | None = None
 
         # Validate external provider egress fence
         self._validate_egress_fence()
@@ -172,10 +282,19 @@ class EmbeddingService:
 
     def _detect_dimension(self) -> None:
         """Probe once before vector storage is opened or an identity is persisted."""
-        if getattr(self, "_missing_st_error", None) is not None:
+        if self._missing_st_error is not None:
             raise EmbeddingCompositionError(
-                'Local embedding support requires: pip install "mesa-memory[ml]"'
+                'Local embedding support requires: pip install "mesa-memory[ml]"',
+                reason=EMBEDDING_FAILURE_DEPENDENCY_MISSING,
             ) from self._missing_st_error
+        if self._load_error is not None:
+            reason = self._load_failure_reason or EMBEDDING_FAILURE_LOAD_FAILED
+            raise EmbeddingUnavailableError(
+                f"Cannot detect embedding dimension for {self._identity.provider}:"
+                f"{_safe_model_label(self._identity.model)} at local model cache; "
+                f"embedding backend is unavailable ({reason})",
+                reason=reason,
+            ) from self._load_error
         try:
             text = "MESA embedding dimension probe"
             if self._provider_fn is not None:
@@ -188,20 +307,30 @@ class EmbeddingService:
             elif self._is_mock:
                 vector = _deterministic_mock_vector(text, self.dimension)
             else:
-                raise EmbeddingUnavailableError("embedding backend is unavailable")
+                raise EmbeddingUnavailableError(
+                    "embedding backend is unavailable",
+                    reason=self._load_failure_reason,
+                )
             if not len(vector) or not all(math.isfinite(float(x)) for x in vector):
                 raise EmbeddingGenerationError("probe returned an empty or nonfinite vector")
             self._identity = replace(self._identity, dimension=len(vector))
             self._operational = True
         except Exception as exc:
-            url = (
+            raw_url = (
                 _embedding_base_url(self._identity) or "https://api.openai.com/v1"
                 if self._identity.provider.lower() in {"ollama", "openai", "openai_compatible"}
                 else "local model cache"
             )
+            url = (
+                _safe_probe_url(raw_url)
+                if raw_url != "local model cache"
+                else raw_url
+            )
             raise EmbeddingUnavailableError(
                 f"Cannot detect embedding dimension for {self._identity.provider}:"
-                f"{self._identity.model} at {url}; embedding probe failed: {exc}"
+                f"{_safe_model_label(self._identity.model)} at {url}; "
+                f"embedding probe failed ({type(exc).__name__})",
+                reason=self._load_failure_reason,
             ) from exc
 
     def _validate_egress_fence(self) -> None:
@@ -225,6 +354,29 @@ class EmbeddingService:
                 f"{NEMOTRON_EMBEDDING_VERSION!r} to fence corrected query/passage "
                 "vectors from the legacy embedding space"
             )
+
+    def _record_local_load_failure(
+        self,
+        exc: Exception,
+        *,
+        reason: EmbeddingLoadFailureReason,
+    ) -> None:
+        """Record the first local load failure and emit one bounded diagnostic."""
+        self._local_model = None
+        self._operational = False
+        if self._load_error is not None:
+            return
+        self._load_error = exc
+        self._load_failure_reason = reason
+        logger.warning(
+            "EMBEDDING_BACKEND_INIT_FAILED | provider=%s model=%s "
+            "revision_set=%s reason=%s error_type=%s",
+            self._identity.provider,
+            _safe_model_label(self._identity.model),
+            bool(self._identity.model_revision),
+            reason,
+            type(exc).__name__,
+        )
 
     def _init_backend(self) -> None:
         """Initialize the local or mock model backend."""
@@ -258,40 +410,32 @@ class EmbeddingService:
 
                 # Model acquisition is explicit operator work; canonical
                 # runtime loading must never reach out to download a model.
-                try:
-                    options: dict[str, Any] = {"local_files_only": True}
-                    if self._identity.model_revision is not None:
-                        options["revision"] = self._identity.model_revision
-                    self._local_model = SentenceTransformer(
-                        self._identity.model, **options
-                    )
-                    self._operational = True
-                except Exception as exc:
-                    logger.info(
-                        "Local embedding model %s is unavailable in the local cache: %s",
-                        self._identity.model,
-                        exc,
-                    )
-            except ImportError as exc:
-                logger.warning(
-                    "EMBEDDING_BACKEND_INIT_FAILED | model=%s provider=%s error=%s",
-                    self._identity.model,
-                    self._identity.provider,
-                    exc,
+                options: dict[str, Any] = {"local_files_only": True}
+                if self._identity.model_revision:
+                    options["revision"] = self._identity.model_revision
+                self._local_model = SentenceTransformer(
+                    self._identity.model, **options
                 )
-                self._local_model = None
-                self._operational = False
+                self._operational = True
+            except ImportError as exc:
+                self._record_local_load_failure(
+                    exc, reason=EMBEDDING_FAILURE_DEPENDENCY_MISSING
+                )
                 self._missing_st_error = exc
             except Exception as exc:
-                logger.warning(
-                    "EMBEDDING_BACKEND_INIT_FAILED | model=%s provider=%s error=%s",
-                    self._identity.model,
-                    self._identity.provider,
-                    exc,
-                )
                 # Do NOT silently switch to another model!
-                self._local_model = None
-                self._operational = False
+                reason = classify_local_embedding_load_error(exc)
+                self._record_local_load_failure(exc, reason=reason)
+
+    @property
+    def load_failure_reason(self) -> EmbeddingLoadFailureReason | None:
+        """Safe classification of the initial local backend load failure, if any."""
+        return self._load_failure_reason
+
+    @property
+    def load_error(self) -> Exception | None:
+        """Original exception from the initial local backend load failure, if any."""
+        return self._load_error
 
     def identity(self) -> EmbeddingIdentity:
         """Return the truthful identity of this embedding service."""
@@ -393,10 +537,14 @@ class EmbeddingService:
                 ) from exc
 
         self._operational = False
+        reason = self._load_failure_reason
+        reason_suffix = f" [reason={reason}]" if reason else ""
         raise EmbeddingUnavailableError(
-            f"Embedding model '{self._identity.model}' ({self._identity.provider}) "
-            "is unavailable and no silent fallback is permitted (fail-closed)."
-        )
+            f"Embedding model '{_safe_model_label(self._identity.model)}' "
+            f"({self._identity.provider}) is unavailable and no silent fallback "
+            f"is permitted (fail-closed).{reason_suffix}",
+            reason=reason,
+        ) from self._load_error
 
     def _embed_single_sync(
         self,
@@ -443,10 +591,14 @@ class EmbeddingService:
                 ) from exc
 
         self._operational = False
+        reason = self._load_failure_reason
+        reason_suffix = f" [reason={reason}]" if reason else ""
         raise EmbeddingUnavailableError(
-            f"Embedding model '{self._identity.model}' ({self._identity.provider}) "
-            "is unavailable and no silent fallback is permitted (fail-closed)."
-        )
+            f"Embedding model '{_safe_model_label(self._identity.model)}' "
+            f"({self._identity.provider}) is unavailable and no silent fallback "
+            f"is permitted (fail-closed).{reason_suffix}",
+            reason=reason,
+        ) from self._load_error
 
     # -----------------------------------------------------------------------
     # Asynchronous API
@@ -740,7 +892,8 @@ def get_embedding_service(
             and getattr(_GLOBAL_EMBEDDING_SERVICE, "_missing_st_error", None) is not None
         ):
             raise EmbeddingCompositionError(
-                'Local embedding support requires: pip install "mesa-memory[ml]"'
+                'Local embedding support requires: pip install "mesa-memory[ml]"',
+                reason=EMBEDDING_FAILURE_DEPENDENCY_MISSING,
             ) from _GLOBAL_EMBEDDING_SERVICE._missing_st_error
         if detect_dimension:
             config.embedding_dimension = _GLOBAL_EMBEDDING_SERVICE.dimension

@@ -60,14 +60,24 @@ olur. Offline işletim prosedürü
 | `GET` | `/v4/catalog/workspaces` | Görünür kapsamda `READER` | Workspace listeler |
 | `POST` | `/v4/catalog/datasets` | Dataset/workspace `OWNER` | Dataset oluşturur |
 | `GET` | `/v4/catalog/datasets` | Görünür kapsamda `READER` | Dataset listeler (`document_count` ve `not_ready_count` dahil) |
+| `PATCH` | `/v4/catalog/datasets/{dataset_id}` | Dataset `OWNER` | Dataset görünen adını (`name`) günceller (`409` çakışma veya silinen dataset için) |
+| `DELETE` | `/v4/catalog/datasets/{dataset_id}` | Dataset `OWNER` veya `PURGE` | Dataset'i önce yazmaya kapatır (`DELETING`), tüm belgeleri D130 ile purge eder, FTS/session/grant/binding temizler (`DELETED`) |
 | `POST` | `/v4/catalog/documents` | Dataset `WRITER` | Document oluşturur |
 | `GET` | `/v4/catalog/documents` | Dataset `READER` | Document listeler |
+| `PATCH` | `/v4/documents/{document_id}` | Dataset `WRITER` | Belgenin görünen başlığını (`title`) günceller (`409` purge edilmiş belge için) |
 | `POST` | `/v4/catalog/revisions` | Dataset `WRITER` | Immutable revision oluşturur |
 | `GET` | `/v4/catalog/revisions` | Dataset `READER` | Revision listeler |
 | `POST` | `/v4/catalog/source-chunks` | Dataset `WRITER` | Exact source chunk oluşturur |
-| `DELETE` | `/v4/catalog/documents/{document_id}` | Dataset `OWNER` + `PURGE` | Kaynak sahipli purge başlatır |
+| `DELETE` | `/v4/catalog/documents/{document_id}` | Dataset `OWNER` + `PURGE` | Kaynak sahipli logical erasure (purge) başlatır |
+| `POST` | `/v4/admin/reclaim` | Tenant `OWNER` veya control `ADMIN` | Fiziksel geri kazanım (LanceDB compaction/version cleanup, WAL `TRUNCATE` doğrulaması, eski rebuild kopyaları ve artık `kuzu_db` temizliği) |
 
-Document purge erases its source and extracted text while retaining identifiers and hashes; shared assertion/entity text remains while another document still owns it.
+Document purge performs logical erasure of all document-derived fields while
+retaining only an allowlisted tombstone (opaque internal ID, state, timestamps,
+acting principal); shared assertion/entity fields stay searchable for surviving
+owners. Run `POST /v4/admin/reclaim` (or `mesa reclaim`) after purges when you
+also need historical LanceDB versions, WAL pages, superseded rebuild
+generations, rebuild backups, or legacy `kuzu_db` files physically removed and
+verified. See [Security and privacy](security-and-privacy.md).
 
 Catalog IDs are tenant-scoped public IDs; physical storage keys are not public
 aliases. Revision/chunk identity, finalization and the distinction between
@@ -137,11 +147,25 @@ dataset read grant and the actor's `SESSION_CREATE` permission. You can supply
 with a time zone offset. `limit` sets the number of passages, from 1 to 50
 with a default of 8.
 
-The response includes `answer`, `citations`, `not_found`, `not_found_reason`,
-`usage`, `latency_ms`, `model` and `degraded_sources`. MESA treats the retrieved
-text as untrusted data in the model prompt and only accepts citations from the
-supplied context. An abstention returns `not_found: true` with an empty answer
-and citations. Usage and latency describe answer generation. Citations carry
+The response includes `answer`, `citations`, `citation_issues`, `not_found`,
+`not_found_reason`, `usage`, `latency_ms`, `model` and `degraded_sources`.
+Inline markers such as `[2]` point to the corresponding `source_number`.
+Repeated citations appear once in the source list, in first-marker order.
+Use consecutive markers such as `[2][4]` for multiple sources. Direct quotes
+use straight double quotes or curly double quotes followed immediately by a
+single marker, as in `“the notice period” [2]`. Bracketed numbers within a quote
+are literal text.
+
+MESA removes invalid markers and strips quote delimiters from text it cannot
+verify verbatim against the cited revision span. The response preserves the
+rest of the answer and reports each change in `citation_issues` with a `code`
+and `source_number` when available. The codes include `unknown_source`,
+`invalid_marker`, `quote_without_marker` and `quote_not_in_passage`. For
+older model outputs with a valid flat source list and no inline markers,
+MESA adds those references at the end and reports `missing_inline_citations`.
+
+Retrieved text is wrapped as untrusted data in the prompt. An abstention
+returns `not_found: true` with an empty answer and citations. Citations carry
 a document ID, revision ID and revision number,
 character span and available validity bounds or PDF/XLSX location. Reopen the
 original passage through the document text endpoint using `revision_id`,
@@ -187,7 +211,7 @@ Optional MESA fields are `document_ids`, `valid_at`, `limit`, `max_tokens`
 `retrieval_mode`.
 
 The response includes an assistant message with a numbered source list,
-top-level `mesa_citations` and `mesa_not_found`, and token `usage`. With
+top-level `mesa_citations`, `mesa_citation_issues` and `mesa_not_found`, and token `usage`. With
 `stream: true`, the server sends one SSE chunk containing the assembled answer
 and the same metadata, followed by `[DONE]`.
 [Runnable example](getting-started.md#use-the-chat-endpoint)

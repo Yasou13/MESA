@@ -236,9 +236,8 @@ async def test_purge_erases_text_and_preserves_other_documents(
                     (erased,),
                 )
             ).fetchone()
-        assert (
-            chunk[0] == hashlib.sha256(f"{marker} durable memory.".encode()).hexdigest()
-        )
+        # D130(a): content hashes are erased from live stores on purge.
+        assert chunk[0] == ""
         await _purge_document(env, "removed-twin")
         assert await env.dao.get_mutation("model-agent", survivor) == original_survivor
         assert shared in await _context(env)
@@ -348,7 +347,25 @@ async def test_purge_preserves_assertion_owned_by_another_document(model_runtime
                     )
                 ).fetchone()
             )
-        assert after == before
+            survivor_doc_id = await env.dao._catalog.resolve_id_in_tx(
+                db, tenant_id="model-tenant", kind="document", external_id="survivor"
+            )
+        # D130(a): shared assertion stays ACTIVE and intact for the surviving owner,
+        # while its provenance fields move off the erased document.
+        assert after["status"] == "ACTIVE"
+        assert after["document_id"] == survivor_doc_id
+        for preserved_field in (
+            "assertion_id",
+            "tenant_id",
+            "dataset_id",
+            "subject_id",
+            "predicate",
+            "object_entity_id",
+            "literal_value",
+            "evidence_span",
+            "confidence",
+        ):
+            assert after[preserved_field] == before[preserved_field]
         assert assertion_id in {row["node_id"] for row in _vector_rows(env.dao)}
 
 

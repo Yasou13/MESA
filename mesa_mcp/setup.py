@@ -256,6 +256,9 @@ def _verify_models(
     from mesa_memory.adapter.factory import AdapterFactory
     from mesa_memory.config import config, refresh_config_from_environment
     from mesa_memory.embedding.service import (
+        EMBEDDING_FAILURE_CACHED_REVISION_MISSING,
+        EMBEDDING_FAILURE_DEPENDENCY_MISSING,
+        classify_local_embedding_load_error,
         get_embedding_service,
         set_global_embedding_service,
     )
@@ -280,27 +283,30 @@ def _verify_models(
                 identity = get_embedding_service(
                     allow_model_loading=True, force_refresh=True, detect_dimension=True
                 ).identity()
-            except Exception:
+            except Exception as exc:
                 if not is_local:
                     raise
-                try:
-                    import sentence_transformers  # noqa: F401
-                except ImportError:
+                reason = classify_local_embedding_load_error(exc)
+                if reason == EMBEDDING_FAILURE_DEPENDENCY_MISSING:
                     raise SetupError(
                         'Could not complete embedding verification (install mesa-memory[ml]: pip install "mesa-memory[ml]").'
+                    ) from None
+                if reason != EMBEDDING_FAILURE_CACHED_REVISION_MISSING:
+                    raise SetupError(
+                        "Could not complete local embedding verification."
                     ) from None
                 model_name = settings["MESA_EMBEDDING_MODEL"].split(":", 1)[1].strip()
                 if not non_interactive:
                     answer = (
                         input(
-                            f"Local cache for {model_name} is missing. Download now? [Y/n]: "
+                            "The selected embedding model revision is missing from the local cache. Download now? [Y/n]: "
                         )
                         .strip()
                         .lower()
                     )
                     if answer not in {"", "y", "yes"}:
                         raise SetupError("Local embedding model download declined.")
-                stage = f"download of {model_name}"
+                stage = "local embedding model download"
                 _download_local_embedding_model(
                     model_name,
                     revision=settings.get("MESA_EMBEDDING_MODEL_REVISION") or None,

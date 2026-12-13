@@ -13,6 +13,7 @@ used for that session.
 
 | Profile | Claude Code | Codex |
 |---|---|---|
+| `lite` | `mesa mcp config claude-code --profile lite` | `mesa mcp config codex --profile lite` |
 | `read` (default) | `mesa mcp config claude-code --profile read` | `mesa mcp config codex --profile read` |
 | `write` | `mesa mcp config claude-code --profile write` | `mesa mcp config codex --profile write` |
 | `admin` | `mesa mcp config claude-code --profile admin` | `mesa mcp config codex --profile admin` |
@@ -29,11 +30,12 @@ as needed. The profile and Core permissions both apply.
 
 | Profile | Tools | Local Core permissions |
 |---|---|---|
+| `lite` | `mesa_recall`, `mesa_read_passages`, `mesa_read_text`, `mesa_list_documents` | Same `READER` grants as `read` |
 | `read` | `mesa_health`, `mesa_list_datasets`, `mesa_list_documents`, `mesa_get_document`, `mesa_recall`, `mesa_read_text`, `mesa_read_passages`, `mesa_get_context`, `mesa_get_mutation_status` | Workspace `READER` and the configured actor's `SESSION_CREATE` permission for sessionless retrieval |
 | `write` | Read tools plus `mesa_remember` and `mesa_improve` | Workspace `WRITER` and `SESSION_CREATE` |
 | `admin` | Write tools plus `mesa_forget`, `mesa_rollback`, `mesa_replay` and `mesa_create_dataset` | Workspace `OWNER`, `SESSION_CREATE`, and `PURGE` and `ROLLBACK` on the default dataset. Core grants those dataset permissions to the creator of each new dataset. |
 
-`mesa_ask` and `mesa_summarize` are available in any profile when Core has a
+`mesa_ask` and `mesa_summarize` are available in `read`, `write`, and `admin` when Core has a
 language model configured for the authorized scope. They use that model to
 generate the result. For a local installation, run `mesa setup` and restart
 `mesa start` to configure it. `mesa_health` reports whether these tools are
@@ -61,6 +63,11 @@ document ingestion command for a full replacement of a multi-chunk source.
    such locators. Both tools cap the total requested range at 20,000 characters
    including surrounding text.
 
+Stdio recall accepts either `query` or `queries` with one to four strings of up
+to 2,000 characters each. Batch results interleave the ranked hits under one
+limit and keep the first occurrence of each passage. `has_more` reports truncation of any query or the
+combined results, and `degraded_sources` combines diagnostics from every query.
+
 `mesa_get_document` reports revision validity, readiness, any ingest failure,
 and whether an original is retained. For bytes use the
 [Core original-file endpoint](docs/api-reference.md). To ingest a file, use
@@ -71,6 +78,10 @@ text block. Text, titles, file labels and model prose are marked as untrusted
 evidence. Character offsets refer to the underlying revision text before that
 wrapping. For a failed call, read `error.code` and `error.details` for the
 server detail, retry interval and next step when available.
+
+Set `MESA_MCP_OUTPUT_MODE=compact` in the stdio server environment to shorten
+results from recall, text and passage reads, and document listings. Compact
+output keeps source locators and the same untrusted-evidence wrapping.
 
 Non-LLM requests default to 10 seconds. Ask, summarize and adaptive context
 default to 120 seconds. Set `MESA_MCP_READ_TIMEOUT_SECONDS` or
@@ -84,6 +95,11 @@ writes use an idempotency key and return an operation ID. Use
 `mesa_get_operation_status` to poll. A separate operator with the Core
 `ADMIN` control role decides pending operations through
 `mesa operations approve` or `mesa operations reject`.
+
+If you use the gateway, purge through the gateway; purges made directly
+against Core (HTTP, CLI, stdio MCP) do not clean the gateway's own records.
+After a gateway purge, the affected operation status returns only the
+operation ID and state.
 
 Set `MESA_GATEWAY_CONTROL_DB` and `MESA_GATEWAY_ENCRYPTION_KEY` for the
 deployment. Provision a client token with `mesa-mcp-gateway credential issue`

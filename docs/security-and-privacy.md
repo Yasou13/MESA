@@ -52,7 +52,67 @@ model will ignore malicious instructions. Review consumers, tool authority and
 output handling. API bounds and source-file containment checks reduce abuse;
 they do not establish document truth or a legal opinion.
 
-Document purge erases its source and extracted text while retaining identifiers and hashes; shared assertion/entity text remains while another document still owns it. Retained generations and rebuild backups still contain historical bytes; retire those copies under your retention policy after verifying a new generation. Purge cannot erase independent backups.
+### Document purge and physical reclaim
+
+`DELETE /v4/catalog/documents/{document_id}` (and `mesa delete` / `mesa_forget`)
+performs **logical erasure** of the document from MESA's live stores:
+
+- **Removed on purge and worker drain:**
+  - Source text, extracted passages, titles, `external_ref` / `source_ref` paths
+    and URIs, caller metadata, validity dates (`valid_from`, `valid_to`),
+    content/declared/manifest hashes, chunk offsets and dispatch payload byte
+    sizes, legal items and legal identities, error fields on raw logs / dispatch
+    / mutations / pipeline runs / projections, and unshared entities, entity
+    aliases, external IDs, assertions, FTS5 entries, and current-version LanceDB
+    vectors.
+  - Caller-supplied document/revision/chunk aliases in `v4_catalog_identities`
+    and caller `idempotency_key` values in `v4_idempotency_receipts` are replaced
+    with non-reversible per-store HMAC fences (revision/chunk aliases are deleted)
+    so retries receive HTTP `409 document is purged` without exposing old
+    admission identifiers or caller keys. Legacy upgraded stores whose physical
+    IDs copied caller names verbatim are atomically rekeyed to random internal
+    IDs.
+  - Unreferenced original blobs under `originals/` are durably queued for unlink
+    in the same transaction and retried automatically; stranded temp/orphan files
+    are reconciled under the writer fence.
+  - Every write path (document creation/backfill, revision creation, source-chunk
+    admission, memory insert, whole-document upload, and late audit writes)
+    refuses a purged parent.
+- **Retained in the tombstone allowlist:**
+  - Only the opaque random internal ID (not derived from content or URI),
+    `PURGED` state, timestamps (`created_at`, `purged_at`), and the acting
+    principal (`purged_by_principal_id`).
+  - Fields and assertions still owned by another live document remain intact and
+    searchable for that surviving owner, with provenance reassigned off the
+    erased document.
+  - On upgraded stores, legacy rows with `NULL` dataset/document provenance
+    cannot be attributed safely; purge reports their counts in
+    `unattributable_legacy_records` and never guesses by free-text matching.
+- **Physical reclaim and out-of-scope copies:**
+  - Logical erasure does not rewrite historical LanceDB table versions,
+    pre-existing SQLite WAL pages held by concurrent readers, superseded rebuild
+    generations, or rebuild backups during the hot purge request. Run explicit
+    physical reclaim (`POST /v4/admin/reclaim`, requiring tenant `OWNER` or
+    control `ADMIN`; SDK `client.reclaim()` / `Mesa.reclaim()`; CLI
+    `mesa reclaim`) after purges and worker drain (typically during a quiet
+    window or on a KVKK compliance schedule). Reclaim acquires exclusive
+    ownership, compacts LanceDB and deletes old table versions, runs
+    `PRAGMA wal_checkpoint(TRUNCATE)` and explicitly reports `busy` if another
+    reader holds a snapshot, deletes superseded rebuild generations, MESA-made
+    rebuild backups and leftover `kuzu_db` files, then verifies by ID that no
+    purged row or vector remains readable in any remaining version. Re-running
+    reclaim after a busy reader closes or when nothing remains is safe and
+    idempotent.
+  - Copies outside MESA's store (user-managed backups, filesystem snapshots,
+    other machines, or text already sent to an external LLM provider or client)
+    are outside Core's erasure boundary and must be governed by your own
+    retention policy.
+
+If you use the gateway, purge through the gateway; purges made directly
+against Core (HTTP, CLI, stdio MCP) do not clean the gateway's own records.
+A gateway-originated purge clears affected operation responses, caller keys,
+document identifiers and approval payloads from its live ledger. Its operation
+status retains the opaque operation ID and state needed for polling.
 
 Avoid query/source content, credentials, raw model output and claim tokens in
 logs. IDs and aggregate diagnostics still reveal operational metadata and need

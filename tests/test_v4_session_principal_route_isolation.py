@@ -193,6 +193,7 @@ async def test_v4_document_purge_requires_owner_and_explicit_permission(
         tenant_id="tenant-a",
         dataset_id="dataset-a",
         document_id="document-a",
+        acting_principal_id="principal-a",
     )
     assert (
         await env.client.delete(url, params={**params, "dataset_id": "dataset-b"})

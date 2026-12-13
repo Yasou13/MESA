@@ -16,13 +16,16 @@ from mesa_client import RECOMMENDED_SYSTEM_PROMPT
 from .adapter import (
     MAX_DOCUMENTS_PAGE,
     MAX_PASSAGES,
+    MAX_QUERY_LENGTH,
     MAX_RECALL_LIMIT,
+    MAX_RECALL_QUERIES,
     MAX_TEXT_CHARS,
     MesaMCPAdapter,
     wrap_evidence_fields,
 )
 from .configuration import (
     CONFIRM_TOOLS,
+    LITE_TOOLS,
     MCPSettings,
     tool_in_profile,
     warn_removed_mcp_env_vars,
@@ -30,6 +33,7 @@ from .configuration import (
 from .confirmation import confirm_destructive_call
 from .contracts import (
     LLM_TOOLS,
+    compact_read_result,
     describe_tool,
     tool_content,
     tool_error,
@@ -58,12 +62,16 @@ def create_mcp_server(
     app._mesa_v4_service = v4_service  # type: ignore[attr-defined]
     adapter = MesaMCPAdapter(service, settings, v4_service)
 
-    tools = [tool for tool in _tools() if tool_in_profile(tool.name, settings.profile)]
+    tools = [
+        tool
+        for tool in _tools(compact=settings.output_mode == "compact")
+        if tool_in_profile(tool.name, settings.profile)
+    ]
     available = {tool.name: tool for tool in tools}
 
     @app.list_tools()  # type: ignore[untyped-decorator]
     async def list_tools() -> list[types.Tool]:
-        llm_available = await adapter.llm_available()
+        llm_available = settings.profile != "lite" and await adapter.llm_available()
         listed = []
         for tool in tools:
             if tool.name in LLM_TOOLS and not llm_available:
@@ -128,7 +136,10 @@ def create_mcp_server(
             return tool_error(MCPError("INTERNAL_ERROR", "MESA operation failed."))
         if name in LLM_TOOLS:
             result = wrap_evidence_fields(result)
-        return tool_content(result), result
+        compact = settings.output_mode == "compact" and name in LITE_TOOLS
+        if compact:
+            result = compact_read_result(name, result)
+        return tool_content(result, compact=compact), result
 
     return app
 
@@ -146,7 +157,7 @@ def create_application() -> tuple[Server, MCPSettings]:
     )
 
 
-def _tools() -> list[types.Tool]:
+def _tools(*, compact: bool = False) -> list[types.Tool]:
     public_id = {
         "type": "string",
         "minLength": 1,
@@ -320,7 +331,21 @@ def _tools() -> list[types.Tool]:
                             "maxLength": 256,
                         },
                     },
-                    "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_QUERY_LENGTH,
+                    },
+                    "queries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_RECALL_QUERIES,
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_QUERY_LENGTH,
+                        },
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -331,7 +356,7 @@ def _tools() -> list[types.Tool]:
                     "valid_from": {"type": "string"},
                     "valid_to": {"type": "string"},
                 },
-                "required": ["query"],
+                "oneOf": [{"required": ["query"]}, {"required": ["queries"]}],
             },
         ),
         types.Tool(
@@ -502,7 +527,7 @@ def _tools() -> list[types.Tool]:
         ),
     ]
 
-    return [describe_tool(tool) for tool in tools]
+    return [describe_tool(tool, compact=compact) for tool in tools]
 
 
 async def _run() -> None:

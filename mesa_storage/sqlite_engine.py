@@ -188,7 +188,7 @@ class AsyncEngine:
     Guarantees:
         1. WAL mode + FULL synchronization on every production connection.
         2. 64 MB page cache to minimise disk I/O on hot paths.
-        3. 5-second busy timeout to handle transient WAL locks.
+        3. 15-second busy timeout to handle transient WAL locks.
         4. Foreign key enforcement.
         5. Bounded concurrency via asyncio.Semaphore.
 

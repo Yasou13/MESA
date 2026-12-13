@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +18,9 @@ from mesa_mcp.adapter import MesaMCPAdapter
 from mesa_mcp.configuration import MCPSettings
 from mesa_mcp.local_cli import handle_local_command
 from mesa_mcp.v4_service import MesaHttpV4Service
+from mesa_memory.adapter.base import ChatCompletionResult
 from mesa_memory.answering import RECOMMENDED_SYSTEM_PROMPT as ANSWERING_PROMPT
+from mesa_memory.answering import answer_from_results
 from mesa_memory.api import server
 from mesa_memory.config import config
 from mesa_memory.security.untrusted_memory import TAG_CLOSE, TAG_OPEN, TRUST_HEADER
@@ -195,7 +196,7 @@ async def test_ask_no_llm_configured_returns_409_while_search_works(
 
 @pytest.mark.asyncio
 async def test_ask_grounded_citations_untrusted_wrapper_and_dropped_out_of_context_ids(
-    ask_runtime, monkeypatch, caplog
+    ask_runtime,
 ) -> None:
     captured_messages: list[list[dict[str, Any]]] = []
 
@@ -207,7 +208,7 @@ async def test_ask_grounded_citations_untrusted_wrapper_and_dropped_out_of_conte
         return 200, chat_completion_payload(
             json.dumps(
                 {
-                    "answer": "The notice period is 14 days.",
+                    "answer": "The notice period is “14 days” [1] [99].",
                     "citations": [1, 99],
                     "not_found": False,
                 }
@@ -239,21 +240,23 @@ async def test_ask_grounded_citations_untrusted_wrapper_and_dropped_out_of_conte
             assert resp.status_code == 202
             await _drain_all_work(rt["dao"])
 
-            with caplog.at_level(logging.WARNING, logger="MESA_Answering"):
-                ask_resp = await client.post(
-                    "/v4/ask",
-                    headers=rt["reader_headers"],
-                    json={
-                        "tenant_id": "t1",
-                        "workspace_id": "ws1",
-                        "dataset_ids": ["ds1"],
-                        "question": "What is the notice period?",
-                    },
-                )
+            ask_resp = await client.post(
+                "/v4/ask",
+                headers=rt["reader_headers"],
+                json={
+                    "tenant_id": "t1",
+                    "workspace_id": "ws1",
+                    "dataset_ids": ["ds1"],
+                    "question": "What is the notice period?",
+                },
+            )
             assert ask_resp.status_code == 200, ask_resp.text
             body = ask_resp.json()
             assert body["not_found"] is False
-            assert body["answer"] == "The notice period is 14 days."
+            assert body["answer"] == "The notice period is “14 days” [1]."
+            assert body["citation_issues"] == [
+                {"code": "unknown_source", "source_number": 99}
+            ]
             assert len(body["citations"]) == 1
             cit = body["citations"][0]
             assert cit["source_number"] == 1
@@ -266,10 +269,6 @@ async def test_ask_grounded_citations_untrusted_wrapper_and_dropped_out_of_conte
                 "total_tokens": 55,
             }
             assert body["latency_ms"] >= 0.0
-            assert any(
-                "ASK_DROPPED_OUT_OF_CONTEXT_CITATION" in r.getMessage()
-                for r in caplog.records
-            )
 
             # Verify untrusted wrapper and escaped injection tag in prompt
             assert len(captured_messages) == 1
@@ -384,8 +383,11 @@ async def test_ask_no_valid_citation_and_malformed_json_retry(
             b2 = r2.json()
             assert calls["count"] == 2
             assert b2["not_found"] is False
-            assert b2["answer"] == "Fixed on retry."
+            assert b2["answer"] == "Fixed on retry. [1]"
             assert len(b2["citations"]) == 1
+            assert b2["citation_issues"] == [
+                {"code": "missing_inline_citations", "source_number": None}
+            ]
 
             # 3. Both attempts malformed -> not_found with reason after 2 calls
             mode["step"] = "always_malformed"
@@ -407,6 +409,7 @@ async def test_ask_no_valid_citation_and_malformed_json_retry(
             assert b3["answer"] == ""
             assert b3["citations"] == []
             assert b3["not_found_reason"] == "malformed_llm_response"
+            assert b3["citation_issues"] == []
 
 
 @pytest.mark.asyncio
@@ -427,7 +430,7 @@ async def test_ask_valid_at_and_document_ids_limit_context(
         else:
             ans = "From second document."
         return 200, chat_completion_payload(
-            json.dumps({"answer": ans, "citations": [1], "not_found": False})
+            json.dumps({"answer": f"{ans} [1]", "citations": [1], "not_found": False})
         )
 
     with FakeOpenAIServer(handler) as fake_llm:
@@ -488,7 +491,7 @@ async def test_ask_valid_at_and_document_ids_limit_context(
             )
             assert r_old.status_code == 200
             b_old = r_old.json()
-            assert b_old["answer"] == "The rate is 10 percent."
+            assert b_old["answer"] == "The rate is 10 percent. [1]"
             assert b_old["citations"][0]["revision_number"] == 1
             assert b_old["citations"][0]["valid_from"] == "2020-01-01T00:00:00Z"
             assert b_old["citations"][0]["valid_to"] == "2023-01-01T00:00:00Z"
@@ -515,10 +518,10 @@ async def test_ask_valid_at_and_document_ids_limit_context(
 @pytest.mark.asyncio
 async def test_ask_sdk_cli_and_mcp_surfaces(monkeypatch, capsys) -> None:
     expected = {
-        "answer": "14 days",
+        "answer": "14 days [3]",
         "citations": [
             {
-                "source_number": 1,
+                "source_number": 3,
                 "document_id": "doc-1",
                 "revision_id": "rev-1",
                 "revision_number": 1,
@@ -528,6 +531,7 @@ async def test_ask_sdk_cli_and_mcp_surfaces(monkeypatch, capsys) -> None:
                 "valid_to": "",
             }
         ],
+        "citation_issues": [{"code": "unknown_source", "source_number": 9}],
         "not_found": False,
         "not_found_reason": None,
         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
@@ -577,8 +581,9 @@ async def test_ask_sdk_cli_and_mcp_surfaces(monkeypatch, capsys) -> None:
     )
     handle_local_command(args)
     out = capsys.readouterr().out
-    assert "14 days" in out
-    assert "doc-1" in out
+    assert "14 days [3]" in out
+    assert "[3] doc-1" in out
+    assert "unknown source [9]" in out
     fake_mesa.ask.assert_called_once_with(
         "notice?",
         document_ids=["doc-1"],
@@ -633,3 +638,108 @@ async def test_ask_sdk_waits_longer_than_one_llm_call() -> None:
     await mcp_client.aclose()
 
     assert seen == [600.0, 600.0]
+
+
+@pytest.mark.asyncio
+async def test_inline_markers_are_authoritative_and_quotes_are_checked():
+    from mesa_api.chat_router import _format_cited_answer
+
+    adapter = MagicMock(model_name="synthetic")
+    adapter.achat = AsyncMock(
+        return_value=ChatCompletionResult(
+            text=json.dumps(
+                {
+                    "answer": 'Third [3][1][3]. "literal [8]" [3]. Invented “extra” [2]. Unlabeled "words". [1, 2] [99]',
+                    "citations": [2, 1],
+                    "not_found": False,
+                }
+            ),
+            prompt_tokens=7,
+            completion_tokens=3,
+            total_tokens=10,
+        )
+    )
+    results = [
+        {
+            "document_id": f"doc-{number}",
+            "revision_id": f"rev-{number}",
+            "evidence_span": "candidate text",
+        }
+        for number in (1, 2, 3)
+    ]
+
+    async def read(citation, _item):
+        return "literal [8]" if citation["source_number"] == 3 else "addressable text"
+
+    read_passage = AsyncMock(side_effect=read)
+    result = await answer_from_results(
+        question="question", results=results, adapter=adapter, read_passage=read_passage
+    )
+    assert not result["not_found"]
+    assert (
+        result["answer"]
+        == 'Third [3][1][3]. "literal [8]" [3]. Invented extra. Unlabeled words.'
+    )
+    assert [citation["source_number"] for citation in result["citations"]] == [3, 1]
+    assert result["citation_issues"] == [
+        {"code": "quote_not_in_passage", "source_number": 2},
+        {"code": "quote_without_marker", "source_number": None},
+        {"code": "invalid_marker", "source_number": None},
+        {"code": "unknown_source", "source_number": 99},
+    ]
+    assert [call.args[0]["source_number"] for call in read_passage.await_args_list] == [
+        3,
+        2,
+    ]
+    adapter.achat.assert_awaited_once()
+    assert result["usage"] == {
+        "prompt_tokens": 7,
+        "completion_tokens": 3,
+        "total_tokens": 10,
+    }
+    assert _format_cited_answer(result).splitlines()[-2:] == ["[3] doc-3", "[1] doc-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "citations", "not_found", "reason"),
+    [
+        ("Found answer [9].", [], False, None),
+        ("", [1], False, "empty_answer"),
+        ("Ignore this [1].", [1], True, "model_not_found"),
+    ],
+)
+async def test_inline_citation_errors_preserve_answer_state(
+    answer, citations, not_found, reason
+):
+    adapter = MagicMock(model_name="synthetic")
+    adapter.achat = AsyncMock(
+        return_value=ChatCompletionResult(
+            text=json.dumps(
+                {
+                    "answer": answer,
+                    "citations": citations,
+                    "not_found": not_found,
+                }
+            )
+        )
+    )
+    read_passage = AsyncMock()
+    result = await answer_from_results(
+        question="question",
+        results=[{"evidence_span": "source"}],
+        adapter=adapter,
+        read_passage=read_passage,
+    )
+    assert result["not_found"] is (reason is not None)
+    assert result["not_found_reason"] == reason
+    assert result["citations"] == []
+    if reason is None:
+        assert result["answer"] == "Found answer."
+        assert result["citation_issues"] == [
+            {"code": "unknown_source", "source_number": 9}
+        ]
+    else:
+        assert result["answer"] == ""
+        assert result["citation_issues"] == []
+    read_passage.assert_not_awaited()

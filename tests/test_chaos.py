@@ -216,17 +216,13 @@ class TestV4ProjectionAndPurgeChaos:
 
         async with sql.connection() as db:
             async with db.execute(
-                "SELECT d.status FROM documents d "
-                "JOIN v4_catalog_identities c ON c.physical_id = d.document_id "
-                "WHERE c.kind = 'document' AND c.external_id = 'doc-purge-crash'"
+                "SELECT COUNT(*) FROM v4_catalog_identities "
+                "WHERE kind = 'document' AND external_id = 'doc-purge-crash'"
             ) as cursor:
+                assert (await cursor.fetchone())[0] == 0
+            async with db.execute("SELECT status FROM documents") as cursor:
                 doc_status = (await cursor.fetchone())[0]
-            async with db.execute(
-                "SELECT sc.content_payload FROM source_chunks sc "
-                "JOIN document_revisions dr ON dr.revision_id = sc.revision_id "
-                "JOIN v4_catalog_identities c ON c.physical_id = dr.document_id "
-                "WHERE c.kind = 'document' AND c.external_id = 'doc-purge-crash'"
-            ) as cursor:
+            async with db.execute("SELECT content_payload FROM source_chunks") as cursor:
                 chunk_text = (await cursor.fetchone())[0]
             async with db.execute(
                 "SELECT c.state FROM artifact_cleanup_outbox c "

@@ -13,7 +13,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -26,6 +26,9 @@ from .configuration import (
     local_mesa_home,
     profile_credentials_path,
 )
+
+if TYPE_CHECKING:
+    from mesa_client import Mesa
 
 
 def resolve_local_paths(
@@ -183,6 +186,13 @@ def start_command(args: argparse.Namespace) -> None:
     )
 
 
+def _scoped_mesa(args: argparse.Namespace) -> Mesa:
+    from mesa_client import Mesa
+
+    dataset_id = getattr(args, "dataset", None)
+    return Mesa(dataset_id=dataset_id) if dataset_id is not None else Mesa()
+
+
 def add_command(args: argparse.Namespace) -> None:
     if args.file == "-":
         if args.source is None:
@@ -194,10 +204,8 @@ def add_command(args: argparse.Namespace) -> None:
             sys.stderr.write(f"File not found: {args.file}\n")
             sys.exit(1)
 
-    from mesa_client import Mesa
-
     wait = not getattr(args, "no_wait", False)
-    mesa = Mesa()
+    mesa = _scoped_mesa(args)
     try:
         if args.file == "-":
             res = mesa.add(sys.stdin.read(), source=args.source, title=args.title, wait=wait)
@@ -219,11 +227,16 @@ def add_command(args: argparse.Namespace) -> None:
 
 
 def search_command(args: argparse.Namespace) -> None:
-    from mesa_client import Mesa
-
-    mesa = Mesa()
+    mesa = _scoped_mesa(args)
     try:
-        results = mesa.search(args.query, limit=args.limit)
+        results = mesa.search(
+            args.query,
+            limit=args.limit,
+            document_ids=getattr(args, "document_id", None),
+            valid_at=getattr(args, "valid_at", None),
+            valid_from=getattr(args, "valid_from", None),
+            valid_to=getattr(args, "valid_to", None),
+        )
     finally:
         mesa.close()
 
@@ -245,9 +258,12 @@ def search_command(args: argparse.Namespace) -> None:
 
 
 def ask_command(args: argparse.Namespace) -> None:
-    from mesa_client import Mesa
-
-    mesa = Mesa()
+    validity_window = {
+        field: value
+        for field in ("valid_from", "valid_to")
+        if (value := getattr(args, field, None)) is not None
+    }
+    mesa = _scoped_mesa(args)
     try:
         resp = mesa.ask(
             args.question,
@@ -256,6 +272,7 @@ def ask_command(args: argparse.Namespace) -> None:
             limit=args.limit,
             expand=args.expand,
             retrieval_mode=args.retrieval_mode,
+            **validity_window,
         )
     finally:
         mesa.close()
@@ -268,9 +285,8 @@ def ask_command(args: argparse.Namespace) -> None:
         reason = resp.get("not_found_reason")
         suffix = f" ({reason})" if reason else ""
         print(f"Not found{suffix}.")
-        return
-
-    print(resp.get("answer", ""))
+    else:
+        print(resp.get("answer", ""))
     citations = resp.get("citations") or []
     if citations:
         print("\nCitations:")
@@ -298,11 +314,16 @@ def ask_command(args: argparse.Namespace) -> None:
             loc_str = f" ({', '.join(loc_parts)})" if loc_parts else ""
             print(f"  [{num}] {doc_id}{rev_str}{span_str}{loc_str}")
 
+    if issues := resp.get("citation_issues"):
+        print("\nCitation issues")
+        for issue in issues:
+            number = issue.get("source_number")
+            marker = f" [{number}]" if number is not None else ""
+            print(f"  {issue['code'].replace('_', ' ')}{marker}")
+
 
 def summarize_command(args: argparse.Namespace) -> None:
-    from mesa_client import Mesa
-
-    mesa = Mesa()
+    mesa = _scoped_mesa(args)
     try:
         resp = mesa.summarize(
             args.document_id,
@@ -324,8 +345,6 @@ def summarize_command(args: argparse.Namespace) -> None:
 
 
 def delete_command(args: argparse.Namespace) -> None:
-    from mesa_client import Mesa
-
     doc_arg = getattr(args, "document_id", None)
     source = getattr(args, "source", None)
     if (doc_arg is None and source is None) or (
@@ -334,7 +353,7 @@ def delete_command(args: argparse.Namespace) -> None:
         sys.stderr.write("Error: Exactly one of document_id or --source is required\n")
         sys.exit(1)
 
-    mesa = Mesa()
+    mesa = _scoped_mesa(args)
     try:
         res = mesa.delete(document_id=doc_arg, source=source)
     finally:
@@ -345,6 +364,103 @@ def delete_command(args: argparse.Namespace) -> None:
     else:
         doc_id = res.get("document_id") or doc_arg or source
         print(f"Purged document {doc_id}")
+
+
+def list_catalog_command(args: argparse.Namespace) -> None:
+    mesa = _scoped_mesa(args)
+    try:
+        scope = {"tenant_id": mesa.tenant_id, "workspace_id": mesa.workspace_id}
+        if args.group == "datasets":
+            response = mesa._client.list_datasets(**scope)
+        else:
+            response = mesa._client.list_documents(**scope, dataset_id=mesa.dataset_id)
+    finally:
+        mesa.close()
+
+    if args.json:
+        print(json.dumps(response, indent=2, ensure_ascii=False))
+        return
+    if args.group == "datasets":
+        for dataset in response["datasets"]:
+            name = dataset.get("name") or dataset.get("dataset_name") or ""
+            print(f"{dataset['dataset_id']}\t{name}")
+    else:
+        for document in response["documents"]:
+            print(
+                f"{document['document_id']}\t{document['status']}\t{document['title']}"
+            )
+
+
+def read_command(args: argparse.Namespace) -> None:
+    mesa = _scoped_mesa(args)
+    try:
+        response = mesa.get_document_text(
+            args.document_id,
+            revision_id=args.revision_id,
+            start=args.start,
+            end=args.end,
+        )
+    finally:
+        mesa.close()
+    if args.json:
+        print(json.dumps(response, indent=2, ensure_ascii=False))
+        return
+
+    print(response["text"])
+    if response["locations"]:
+        print("\nLocations:")
+        for location in response["locations"]:
+            parts = [f"span {location['start']}..{location['end']}"]
+            if location.get("page") is not None:
+                parts.append(f"page {location['page']}")
+            if location.get("sheet") is not None:
+                parts.append(f"sheet {location['sheet']}")
+            if (
+                location.get("row_start") is not None
+                and location.get("row_end") is not None
+            ):
+                parts.append(f"rows {location['row_start']}..{location['row_end']}")
+            print("  " + ", ".join(parts))
+
+
+def original_command(args: argparse.Namespace) -> None:
+    mesa = _scoped_mesa(args)
+    try:
+        original = mesa.get_document_original(
+            args.document_id, revision_id=args.revision_id
+        )
+    finally:
+        mesa.close()
+
+    try:
+        fd, name = tempfile.mkstemp(dir=args.output.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(original["content"])
+            temporary.replace(args.output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError as exc:
+        sys.stderr.write(f"Error writing original: {exc}\n")
+        sys.exit(1)
+    print(f"Saved {len(original['content'])} bytes to {args.output}")
+
+
+def catalog_admin_command(args: argparse.Namespace) -> None:
+    mesa = _scoped_mesa(args)
+    try:
+        if args.group == "rename-dataset":
+            response = mesa.rename_dataset(args.name)
+        elif args.group == "delete-dataset":
+            response = mesa.delete_dataset()
+        elif args.group == "rename-document":
+            response = mesa.rename_document(args.document_id, args.title)
+        else:
+            response = mesa.reclaim()
+    finally:
+        mesa.close()
+    print(json.dumps(response, indent=2, ensure_ascii=False))
 
 
 def status_command(args: argparse.Namespace) -> None:
@@ -435,7 +551,12 @@ async def _provision_mcp_profile(
     if api_key is None:
         access = AccessControl(str(policy_path))
         await access.initialize()
-        role = {"read": "READER", "write": "WRITER", "admin": "OWNER"}[profile]
+        role = {
+            "lite": "READER",
+            "read": "READER",
+            "write": "WRITER",
+            "admin": "OWNER",
+        }[profile]
         await access.grant_scope_role(
             principal_id,
             tenant_id=connection["tenant_id"],
@@ -589,17 +710,22 @@ def register_local_commands(subparsers: argparse._SubParsersAction) -> None:
         "ask", help="ask a grounded question with citations"
     )
     ask_parser.add_argument("question", help="question to answer from MESA evidence")
-    ask_parser.add_argument(
-        "--document-id",
-        action="append",
-        default=None,
-        help="restrict search to one or more document IDs (repeatable)",
-    )
-    ask_parser.add_argument(
-        "--valid-at",
-        default=None,
-        help="ISO-8601 timestamp with timezone offset for point-in-time search",
-    )
+    for parser in (search_parser, ask_parser):
+        parser.add_argument(
+            "--document-id",
+            action="append",
+            help="restrict to document IDs (repeatable)",
+        )
+        parser.add_argument(
+            "--valid-at",
+            help="ISO-8601 timestamp with timezone for point-in-time search",
+        )
+        parser.add_argument(
+            "--valid-from", help="start of the validity window (ISO-8601 with timezone)"
+        )
+        parser.add_argument(
+            "--valid-to", help="end of the validity window (ISO-8601 with timezone)"
+        )
     ask_parser.add_argument(
         "--limit", type=int, default=8, help="maximum evidence passages (default: 8)"
     )
@@ -644,6 +770,66 @@ def register_local_commands(subparsers: argparse._SubParsersAction) -> None:
     )
     delete_parser.add_argument("--json", action="store_true", help="output JSON")
 
+    datasets_parser = subparsers.add_parser(
+        "datasets", help="list datasets in the workspace"
+    )
+    documents_parser = subparsers.add_parser(
+        "documents", help="list documents in a dataset"
+    )
+    read_parser = subparsers.add_parser(
+        "read", help="read revision text and source locations"
+    )
+    read_parser.add_argument("document_id", help="document ID to read")
+    read_parser.add_argument("--revision-id", help="revision ID (defaults to ACTIVE)")
+    read_parser.add_argument("--start", type=int, help="inclusive character offset")
+    read_parser.add_argument("--end", type=int, help="exclusive character offset")
+    for parser in (datasets_parser, documents_parser, read_parser):
+        parser.add_argument("--json", action="store_true", help="output JSON")
+
+    original_parser = subparsers.add_parser(
+        "original", help="download an original file"
+    )
+    original_parser.add_argument("document_id", help="document ID to download")
+    original_parser.add_argument(
+        "--revision-id", help="revision ID (defaults to ACTIVE)"
+    )
+    original_parser.add_argument(
+        "-o", "--output", type=Path, required=True, help="destination file path"
+    )
+
+    subparsers.add_parser(
+        "reclaim", help="reclaim physically retained data after purge"
+    )
+    rename_dataset_parser = subparsers.add_parser(
+        "rename-dataset", help="change a dataset's display name"
+    )
+    rename_dataset_parser.add_argument("name", help="new display name")
+    delete_dataset_parser = subparsers.add_parser(
+        "delete-dataset", help="purge and delete a dataset"
+    )
+    rename_document_parser = subparsers.add_parser(
+        "rename-document", help="change a document's title"
+    )
+    rename_document_parser.add_argument("document_id", help="document ID to rename")
+    rename_document_parser.add_argument("title", help="new document title")
+
+    for parser in (
+        add_parser,
+        search_parser,
+        ask_parser,
+        summarize_parser,
+        delete_parser,
+        documents_parser,
+        read_parser,
+        original_parser,
+        rename_dataset_parser,
+        delete_dataset_parser,
+        rename_document_parser,
+    ):
+        parser.add_argument(
+            "--dataset", metavar="ID", help="override the configured dataset"
+        )
+
     status_parser = subparsers.add_parser(
         "status", help="check server health and readiness"
     )
@@ -682,6 +868,14 @@ def handle_local_command(args: argparse.Namespace) -> None:
         "ask": ask_command,
         "summarize": summarize_command,
         "delete": delete_command,
+        "datasets": list_catalog_command,
+        "documents": list_catalog_command,
+        "read": read_command,
+        "original": original_command,
+        "reclaim": catalog_admin_command,
+        "rename-dataset": catalog_admin_command,
+        "delete-dataset": catalog_admin_command,
+        "rename-document": catalog_admin_command,
         "status": status_command,
         "mcp-config": mcp_config_command,
         "mcp": mcp_config_command,

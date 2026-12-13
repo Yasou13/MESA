@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import re
+import secrets
 import uuid
 from typing import Any, Protocol
 
 from mesa_storage.sqlite_engine import AsyncEngine
+
+_TOMBSTONE_HMAC_SETTING_KEY = "_mesa_tombstone_hmac_key"
+PURGED_EXTERNAL_ID_PREFIX = "purged:"
+_FENCED_TOMBSTONE_RE = re.compile(r"^purged:[0-9a-f]{64}$")
 
 
 class CatalogIdentityNotFoundError(ValueError):
@@ -60,6 +69,84 @@ class CatalogRepository:
     def __init__(self, sqlite_engine: AsyncEngine) -> None:
         self._sql = sqlite_engine
 
+    @staticmethod
+    async def get_tombstone_hmac_key_in_tx(db: Any) -> bytes | None:
+        """Read the per-store tombstone HMAC key without writing (read-only safe)."""
+        async with db.execute(
+            "SELECT setting_value_json FROM control_plane_settings "
+            "WHERE setting_key = ?",
+            (_TOMBSTONE_HMAC_SETTING_KEY,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or not row[0]:
+            return None
+        try:
+            raw = json.loads(str(row[0]))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(raw, str) or not raw:
+            return None
+        try:
+            return bytes.fromhex(raw)
+        except ValueError:
+            return None
+
+    @classmethod
+    async def get_or_create_tombstone_hmac_key_in_tx(cls, db: Any) -> bytes:
+        """Return or initialize the per-store 256-bit key for purged-ID fencing."""
+        existing = await cls.get_tombstone_hmac_key_in_tx(db)
+        if existing is not None:
+            return existing
+        generated = secrets.token_hex(32)
+        await db.execute(
+            "INSERT OR IGNORE INTO control_plane_settings "
+            "(setting_key, setting_value_json, updated_at, updated_by) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP, 'system')",
+            (_TOMBSTONE_HMAC_SETTING_KEY, json.dumps(generated)),
+        )
+        key = await cls.get_tombstone_hmac_key_in_tx(db)
+        if key is None:
+            raise RuntimeError("failed to initialize tombstone HMAC key")
+        return key
+
+    @staticmethod
+    def is_fenced_tombstone_key(value: str) -> bool:
+        """Return True iff ``value`` has the exact shape of a keyed tombstone digest."""
+        return bool(_FENCED_TOMBSTONE_RE.fullmatch(value))
+
+    @staticmethod
+    def purged_document_external_id(
+        key: bytes, *, tenant_id: str, external_id: str
+    ) -> str:
+        """Derive a non-reversible per-store fenced lookup key for a purged document."""
+        digest = hmac.new(
+            key,
+            f"doc:{tenant_id}:{external_id}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"{PURGED_EXTERNAL_ID_PREFIX}{digest}"
+
+    @staticmethod
+    def purged_idempotency_key(
+        key: bytes,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        dataset_id: str,
+        operation_type: str,
+        idempotency_key: str,
+    ) -> str:
+        """Derive a non-reversible per-store fenced lookup key for a purged receipt."""
+        digest = hmac.new(
+            key,
+            (
+                f"idem:{tenant_id}:{agent_id}:{dataset_id}:"
+                f"{operation_type}:{idempotency_key}"
+            ).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"{PURGED_EXTERNAL_ID_PREFIX}{digest}"
+
     async def resolve_id_in_tx(
         self,
         db: Any,
@@ -78,6 +165,20 @@ class CatalogRepository:
             row = await cursor.fetchone()
         if row is not None:
             return str(row[0])
+        if kind == "document":
+            hmac_key = await self.get_tombstone_hmac_key_in_tx(db)
+            if hmac_key is not None:
+                fenced_id = self.purged_document_external_id(
+                    hmac_key, tenant_id=tenant_id, external_id=external_id
+                )
+                async with db.execute(
+                    "SELECT physical_id FROM v4_catalog_identities "
+                    "WHERE tenant_id = ? AND kind = 'document' AND external_id = ?",
+                    (tenant_id, fenced_id),
+                ) as cursor:
+                    fenced_row = await cursor.fetchone()
+                if fenced_row is not None:
+                    return str(fenced_row[0])
         if not create:
             raise CatalogIdentityNotFoundError(
                 f"unknown {kind} external identifier in tenant scope"
@@ -229,11 +330,13 @@ class CatalogRepository:
             )
             dataset_created = bool(insert_cursor.rowcount == 1)
             async with db.execute(
-                "SELECT tenant_id, workspace_id FROM datasets WHERE dataset_id = ?",
+                "SELECT tenant_id, workspace_id, status FROM datasets WHERE dataset_id = ?",
                 (dataset_id,),
             ) as cursor:
                 row = await cursor.fetchone()
             if row is None or row[0] != tenant_id or row[1] != workspace_id:
                 raise ValueError("dataset identity collides with another catalog scope")
+            if str(row[2]).upper() != "ACTIVE":
+                raise ValueError(f"dataset is {str(row[2]).lower()}")
             await db.commit()
         return dataset_created

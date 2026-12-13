@@ -722,6 +722,89 @@ class VectorEngine:
             delete_unverified=False,
         )
 
+    async def reclaim_versions(
+        self,
+        *,
+        purged_node_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        """Compact LanceDB tables, remove old versions, and verify purged IDs (D130 b).
+
+        Must only be invoked under exclusive storage ownership (explicit admin reclaim),
+        never during hot-path document purge.
+        """
+        if not self._initialized:
+            return {
+                "tables_checked": 0,
+                "tables_compacted": 0,
+                "versions_removed": 0,
+                "remaining_versions_by_table": {},
+                "surviving_purged_vector_ids": [],
+                "errors": [],
+            }
+        purged_set = {str(nid) for nid in purged_node_ids if nid}
+        loop = asyncio.get_running_loop()
+        async with self._maintenance_lock:
+            async with self._mutation_lock:
+                return await loop.run_in_executor(
+                    self._executor, self._sync_reclaim_versions, purged_set
+                )
+
+    def _sync_reclaim_versions(self, purged_node_ids: set[str]) -> dict[str, Any]:
+        assert self._db is not None
+        tables_checked = 0
+        tables_compacted = 0
+        versions_removed = 0
+        remaining_versions_by_table: dict[str, list[int]] = {}
+        surviving_purged: set[str] = set()
+        errors: list[str] = []
+
+        for table_name in sorted(self._list_table_names()):
+            if not table_name.startswith(_DEFAULT_TABLE_PREFIX):
+                continue
+            tables_checked += 1
+            try:
+                table = self._db.open_table(table_name)
+                versions_before = [int(v["version"]) for v in table.list_versions()]
+                if len(versions_before) > 1:
+                    table.optimize(
+                        cleanup_older_than=timedelta(0),
+                        delete_unverified=True,
+                    )
+                    tables_compacted += 1
+                    self._mutations_since_maintenance[table_name] = 0
+                    with self._table_lock:
+                        self._tables.pop(table_name, None)
+                        self._scoped_ids_cache = None
+                    table = self._db.open_table(table_name)
+                versions_after = [int(v["version"]) for v in table.list_versions()]
+                versions_removed += max(0, len(versions_before) - len(versions_after))
+                remaining_versions_by_table[table_name] = versions_after
+
+                if purged_node_ids:
+                    for version in versions_after:
+                        table.checkout(version)
+                        arrow = table.to_arrow()
+                        if "node_id" in arrow.column_names:
+                            present = set(arrow.column("node_id").to_pylist())
+                            surviving_purged.update(present & purged_node_ids)
+                    table.checkout_latest()
+            except Exception as exc:
+                errors.append(f"{table_name}: {type(exc).__name__}")
+                logger.warning(
+                    "VECTOR_RECLAIM_FAILED | table=%s error=%s",
+                    table_name,
+                    type(exc).__name__,
+                )
+
+        return {
+            "tables_checked": tables_checked,
+            "tables_compacted": tables_compacted,
+            "versions_removed": versions_removed,
+            "remaining_versions_by_table": remaining_versions_by_table,
+            "surviving_purged_vector_ids": sorted(surviving_purged),
+            "errors": errors,
+        }
+
     # ------------------------------------------------------------------
     # E1 FIX: Orphan reconciliation support
     # ------------------------------------------------------------------

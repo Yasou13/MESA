@@ -164,6 +164,26 @@ A grounded answer includes citations. When the retrieved evidence cannot
 answer the question, MESA returns `not_found`. The library documents in this
 example contain opening hours and loan rules.
 
+## Browse and manage documents
+
+Run `mesa datasets` to find a dataset ID, then `mesa documents --dataset ID`
+to find its document IDs. Use `mesa read DOCUMENT_ID` to read revision text
+with character offsets and available page or sheet locations. Use `--start`
+and `--end` to read a slice, `--revision-id` to select a revision and `--json`
+for structured text or catalog output.
+
+Use `mesa original DOCUMENT_ID --output PATH` to download a retained original.
+The `--dataset ID` selector applies to document commands including `add`,
+`search`, `ask`, `summarize`, and `delete`. Search and ask accept
+`--valid-at` or a window using `--valid-from` and `--valid-to`.
+
+Use `mesa rename-document DOCUMENT_ID TITLE` to change a document's title and
+`mesa rename-dataset NAME --dataset ID` to change a dataset's display name.
+`mesa delete-dataset --dataset ID` purges the dataset's documents.
+
+`mesa reclaim` operates on the Core store and reports the result as JSON.
+[Purge and reclaim](security-and-privacy.md#document-purge-and-physical-reclaim)
+
 ## Summarize a document
 
 Pass the document ID reported by `mesa add`. Here, adding the same file again
